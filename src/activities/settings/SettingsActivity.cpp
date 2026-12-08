@@ -40,6 +40,9 @@
 #include "components/UIThemeTokens.h"
 #include "components/UiAppHelpers.h"
 #include "fontIds.h"
+#if CROSSPOINT_DASHBOARD_UI_ENABLED
+#include "activities/dashboard/DashboardDiagnosticsActivity.h"
+#endif
 #include "util/DashboardMode.h"
 #include "util/DashboardStore.h"
 #include "util/PluginEvents.h"
@@ -105,7 +108,41 @@ bool belongsToControlsGroup(const SettingInfo& setting, ControlsGroup group) {
 
 // Device-only action rows added per section, beyond the shared list.
 #if CROSSPOINT_DASHBOARD_UI_ENABLED
-constexpr size_t EXTRA_ROWS_PER_SECTION = 8;
+constexpr size_t EXTRA_ROWS_PER_SECTION = 11;
+
+dashboard::Orientation nextOrientationChoice(const dashboard::Orientation cur) {
+  switch (cur) {
+    case dashboard::Orientation::Auto:
+      return dashboard::Orientation::Portrait;
+    case dashboard::Orientation::Portrait:
+      return dashboard::Orientation::Landscape;
+    case dashboard::Orientation::Landscape:
+      return dashboard::Orientation::Auto;
+  }
+  return dashboard::Orientation::Auto;
+}
+
+const char* orientationDisplayLabel(const dashboard::Orientation cur) {
+  switch (cur) {
+    case dashboard::Orientation::Auto:
+      return "Auto";
+    case dashboard::Orientation::Portrait:
+      return "Portrait";
+    case dashboard::Orientation::Landscape:
+      return "Landscape";
+  }
+  return "Auto";
+}
+
+uint8_t nextFullRefreshChoice(const uint8_t cur) {
+  static constexpr uint8_t CHOICES[] = {1, 4, 8, 12, 16, 20};
+  for (size_t i = 0; i < sizeof(CHOICES); ++i) {
+    if (CHOICES[i] > cur) {
+      return CHOICES[i];
+    }
+  }
+  return CHOICES[0];
+}
 #else
 constexpr size_t EXTRA_ROWS_PER_SECTION = 6;
 #endif
@@ -212,7 +249,10 @@ void SettingsActivity::rebuildSettings() {
   }
 #if CROSSPOINT_DASHBOARD_UI_ENABLED
   addAction(SettingsSection::General, StrId::STR_NONE_OPT, SettingAction::DashboardMode);
+  addAction(SettingsSection::General, StrId::STR_NONE_OPT, SettingAction::DashboardOrientation);
+  addAction(SettingsSection::General, StrId::STR_NONE_OPT, SettingAction::DashboardFullRefresh);
   addAction(SettingsSection::General, StrId::STR_NONE_OPT, SettingAction::OpenDashboard);
+  addAction(SettingsSection::General, StrId::STR_NONE_OPT, SettingAction::DashboardDiagnostics);
 #endif
   addAction(SettingsSection::General, StrId::STR_ABOUT, SettingAction::About);
   rebuildRowItems();
@@ -247,8 +287,14 @@ void SettingsActivity::rebuildRowItems() {
 #if CROSSPOINT_DASHBOARD_UI_ENABLED
     if (settings[i].action == SettingAction::DashboardMode) {
       item.label = "Wall Dashboard";
+    } else if (settings[i].action == SettingAction::DashboardOrientation) {
+      item.label = "Dashboard Orientation";
+    } else if (settings[i].action == SettingAction::DashboardFullRefresh) {
+      item.label = "Dashboard Full Refresh";
     } else if (settings[i].action == SettingAction::OpenDashboard) {
       item.label = "Open Wall Dashboard";
+    } else if (settings[i].action == SettingAction::DashboardDiagnostics) {
+      item.label = "Dashboard Diagnostics";
     }
 #endif
     item.actionValue = static_cast<int16_t>(i);
@@ -572,9 +618,22 @@ void SettingsActivity::toggleSelectedSetting() {
       case SettingAction::DashboardMode:
         dashboard::setEnabled(!dashboard::isEnabled());
         return;
+      case SettingAction::DashboardOrientation:
+        dashboard::setOrientation(nextOrientationChoice(dashboard::getConfig().orientation));
+        return;
+      case SettingAction::DashboardFullRefresh:
+        dashboard::setFullRefreshEvery(nextFullRefreshChoice(dashboard::getConfig().fullRefreshEvery));
+        return;
       case SettingAction::OpenDashboard:
         activityManager.goToDashboard(0);
         return;
+      case SettingAction::DashboardDiagnostics:
+        if (auto activity = makeUniqueNoThrow<DashboardDiagnosticsActivity>(renderer, mappedInput, 0)) {
+          startActivityForResult(std::move(activity), nullptr);
+        } else {
+          LOG_ERR("SETTINGS", "OOM: DashboardDiagnosticsActivity");
+        }
+        break;
 #endif
       case SettingAction::About:
         if (auto activity = makeUniqueNoThrow<AboutActivity>(renderer, mappedInput)) {
@@ -697,7 +756,20 @@ void SettingsActivity::buildScreen(UiScreen& screen) {
       GUI.setCheckboxRow(rowItems_[i], dashboard::isEnabled());
       continue;
     }
-    if (setting.action == SettingAction::OpenDashboard) {
+    if (setting.action == SettingAction::DashboardOrientation) {
+      rowValues_[i] = orientationDisplayLabel(dashboard::getConfig().orientation);
+      rowItems_[i].value = rowValues_[i].c_str();
+      continue;
+    }
+    if (setting.action == SettingAction::DashboardFullRefresh) {
+      char buf[24];
+      std::snprintf(buf, sizeof(buf), "Every %u",
+                    static_cast<unsigned>(dashboard::clampFullRefreshEvery(dashboard::getConfig().fullRefreshEvery)));
+      rowValues_[i] = buf;
+      rowItems_[i].value = rowValues_[i].c_str();
+      continue;
+    }
+    if (setting.action == SettingAction::OpenDashboard || setting.action == SettingAction::DashboardDiagnostics) {
       rowValues_[i].clear();
       rowItems_[i].value = nullptr;
       continue;
@@ -735,7 +807,9 @@ void SettingsActivity::drawFooter() {
   const int selected = nav.selected;
   const bool validSelection = selected >= 0 && selected < static_cast<int>(settings.size());
 #if CROSSPOINT_DASHBOARD_UI_ENABLED
-  const bool isDashboardToggle = validSelection && settings[selected].action == SettingAction::DashboardMode;
+  const bool isDashboardToggle = validSelection && (settings[selected].action == SettingAction::DashboardMode ||
+                                                    settings[selected].action == SettingAction::DashboardOrientation ||
+                                                    settings[selected].action == SettingAction::DashboardFullRefresh);
 #else
   constexpr bool isDashboardToggle = false;
 #endif

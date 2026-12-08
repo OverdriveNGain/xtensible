@@ -1,8 +1,8 @@
 # Wall Dashboard Mode (Xteink X4 Pro)
 
-Wall dashboard mode turns the Xteink X4 Pro (`x4pro` firmware) into a multi-page dashboard display. Sleep is the default state: on every deep-sleep timer wakeup, the device keeps the frontlight off, connects to a saved Wi-Fi network, checks `GET <baseUrl>/api/v1/board/meta`, downloads only changed `480x800` 1-bit portrait BMP pages into `/board/`, paints the wake-time `show_page` (1:1 with the 24 px bottom indicator), tears down Wi-Fi, and goes straight back to deep sleep for the `next_wake_seconds` returned by `meta`.
+Wall dashboard mode turns the Xteink X4 Pro (`x4pro` firmware) into a multi-page dashboard display. Sleep is the default state: on every deep-sleep timer wakeup, the device keeps the frontlight off, connects to a saved Wi-Fi network, checks `GET <baseUrl>/api/v1/board/meta`, downloads only changed 1-bit BMP pages (`480x800` portrait or `800x480` landscape) into `/board/`, paints the wake-time `show_page` with a full refresh and the 24 px bottom indicator, tears down Wi-Fi, and goes straight back to deep sleep for the `next_wake_seconds` returned by `meta`.
 
-When the user turns the device on deliberately (Power button wake), it opens the cached page for the current slot (`showPage`) immediately before any network activity, accepts horizontal swipes and Previous/Next button flips, and returns to deep sleep on the standard idle timeout or Power button press. The next scheduled timer wake always paints the wake-time `show_page` again, never the page the user last swiped to.
+When the user turns the device on deliberately (Power button wake), it opens the cached page for the current slot (`showPage`) immediately before any network activity, accepts horizontal swipes, edge taps, and Previous/Next button flips, and returns to deep sleep on the standard idle timeout or Power button press. The next scheduled timer wake always paints the wake-time `show_page` again, never the page the user last swiped to.
 
 ## Prerequisites
 
@@ -16,21 +16,41 @@ When the user turns the device on deliberately (Power button wake), it opens the
   "enabled": true,
   "baseUrl": "https://dashboard.example.com/board",
   "token": "YOUR_BOARD_TOKEN",
-  "intervalSeconds": 10800
+  "intervalSeconds": 10800,
+  "minBatteryPercent": 20,
+  "orientation": "auto",
+  "fullRefreshEvery": 8
 }
 ```
 
-### Fields
+### Settings Table
 
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `enabled` | boolean | `false` | Enables timer-wake dashboard sync and arms the wake timer whenever the device enters deep sleep. |
-| `baseUrl` | string | `""` | Server base URL (`http://` or `https://`). Syncs `<baseUrl>/api/v1/board/meta` and `<baseUrl>/api/v1/board/page/{n}.bmp`. Trailing slashes are stripped. |
-| `token` | string | `""` | Sent as the `X-Board-Token` HTTP request header. |
-| `intervalSeconds` | number | `10800` | Fallback deep-sleep wakeup interval in seconds (`900`..`86400`) used before `meta` supplies `next_wake_seconds`. |
-| `minBatteryPercent` | number | `20` | Optional battery percentage cutoff (`20`..`50`). Below this level, Wi-Fi join is skipped and the timer re-arms. |
+| Field (`dashboard.json`) | Settings UI (`Settings -> System`) | Type / Values | Default | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | `Wall Dashboard` | boolean | `false` | Enables timer-wake dashboard sync and arms the wake timer whenever the device enters deep sleep. |
+| `baseUrl` | — | string | `""` | Server base URL (`http://` or `https://`). Syncs `<baseUrl>/api/v1/board/meta` and `<baseUrl>/api/v1/board/page/{n}.bmp`. Trailing slashes are stripped. |
+| `token` | — | string | `""` | Sent as the `X-Board-Token` HTTP request header. |
+| `intervalSeconds` | — | number (`900`..`86400`) | `10800` | Fallback deep-sleep wakeup interval in seconds used before `meta` supplies `next_wake_seconds`. |
+| `minBatteryPercent` | — | number (`20`..`50`) | `20` | Battery percentage cutoff. Below this level, Wi-Fi join is skipped and the timer re-arms. |
+| `orientation` | `Dashboard Orientation` | `"auto"`, `"portrait"`, `"landscape"` | `"auto"` | `"auto"` follows `meta.orientation` from the server; `"portrait"` or `"landscape"` appends `?orientation=<value>` to requests. |
+| `fullRefreshEvery` | `Dashboard Full Refresh` | number (`1`..`50`; UI cycles `1, 4, 8, 12, 16, 20`) | `8` | Runs a `FULL_REFRESH` every N interactive page flips to clear e-ink ghosting; timer wakes and initial opens always perform a `FULL_REFRESH`. |
+| — | `Open Wall Dashboard` | action | — | Opens `DashboardActivity` immediately from cached pages. |
+| — | `Dashboard Diagnostics` | action | — | Opens the read-only `DashboardDiagnosticsActivity` screen (no network needed). |
 
 `/.crosspoint/dashboard.json` is listed in `protectedpaths::SENSITIVE_FILES` so the web file manager and SD plugins cannot read or overwrite your `token`.
+
+## Orientation & Native Scan Direction
+
+- Pages are rendered server-side in either **480x800** (`portrait`) or **800x480** (`landscape`).
+- The X4 Pro panel's native scan direction is **800x480 landscape** (`GfxRenderer::LandscapeCounterClockwise`, `phyX = x`, `phyY = y`).
+- The device paints whichever canvas arrives 1:1 with **zero device-side rotation math**.
+- Both `renderPageIndicator` (bottom `24 px` strip) and touch hit areas (swipes, left/right third taps, and bottom indicator bar diagnostics trigger) follow the active canvas orientation automatically.
+- Exiting `DashboardActivity` restores `GfxRenderer::Portrait` so Home, Settings, and Diagnostics always render in portrait.
+
+## Refresh Policy
+
+- **Timer wakes and opening the dashboard**: always `HalDisplay::FULL_REFRESH` so ghosting never accumulates over unattended operation.
+- **Interactive page flips**: `HalDisplay::FAST_REFRESH` for responsiveness, automatically promoted to `HalDisplay::FULL_REFRESH` every `fullRefreshEvery` flips (default `8`).
 
 ## Wake Timing (`next_wake_seconds`)
 
@@ -44,31 +64,35 @@ When the user turns the device on deliberately (Power button wake), it opens the
   - `pageCount`: number of cached pages
   - `etags`: per-page `ETag` list (`If-None-Match` sends `304` for unchanged pages)
   - `titles`: page titles read from `meta` (never hardcoded)
+  - `orientation`: active canvas orientation (`portrait` or `landscape`)
   - `showPage`: wake-time page requested by server `meta.show_page`
   - `lastDisplayedPage`: local display preference updated on user swipes (never overrides `showPage` on wake)
   - `nextWakeSeconds` / `nextPageAt`: server-provided wake cadence and boundary timestamp
   - `lastSyncTime` / `lastSyncEpoch`: timestamp of the last successful sync
+  - `lastWifiRssi` / `lastWakeCause`: telemetry displayed on the Diagnostics screen
 
-## Navigation & Indicator
+## Navigation, Indicator & Diagnostics Screen
 
-- **Swipe**: Horizontal swipe left advances to the next page; swipe right goes to the previous page, wrapping at both ends (works completely offline).
+- **Swipe / Taps**: Horizontal swipe left (or tap right third) advances to the next page; swipe right (or tap left third) goes to the previous page, wrapping at both ends (works completely offline).
 - **Physical buttons**: Previous / Next side keys (`PageBack` / `PageForward`, plus `Left` / `Right` in simulator) perform the same wrapped page turn.
-- **Page indicator**: Rendered at display time in the bottom `24 px` strip (`n/total` plus filled/hollow dots, black ink on a solid white strip) so it remains readable over dark pages with zero extra download. The server leaves the bottom 24 px band clean.
+- **Page indicator**: Rendered at display time in the bottom `24 px` strip (`n/total` plus filled/hollow dots, black ink on a solid white strip) at the bottom edge of whichever canvas (`480x800` or `800x480`) is delivered.
+- **Diagnostics screen**: Reachable offline from the dashboard by **triple-tapping** or **long-pressing** the bottom 24 px indicator bar, or via `Settings -> System -> Dashboard Diagnostics`. Displays last wake cause, last sync time, orientation, current page and full-refresh cadence, battery percent and power source, Wi-Fi RSSI, free SD space, per-page ETags, and the last 5 lines of `wake.log`.
 - **Session persistence**: When sleeping from `DashboardActivity` (idle timeout or Power button), `SleepActivity` is skipped so the dashboard image remains on screen. Next timer wake restores `showPage`.
 
-## Fail-Closed & Recovery
+## Fail-Closed & Recovery Steps
 
-- **Image contract**: Expects uncompressed 1-bit `480x800` BMPs (`biPlanes == 1`, `biBitCount == 1`, `biCompression == 0`, valid palette before pixels, `<= 128 KB`), rendered 1:1 (`HALF_REFRESH` on timer wake and initial open, `FAST_REFRESH` on page flips).
-- **Fail closed**: Network errors, timeouts, `401`, non-`200`/`304`, short reads, or malformed BMP/meta responses leave cached `/board/` files and the current panel image untouched and immediately return to deep sleep with the wake timer re-armed.
+- **Image contract**: Expects uncompressed 1-bit `480x800` (portrait) or `800x480` (landscape) BMPs (`biPlanes == 1`, `biBitCount == 1`, `biCompression == 0`, valid palette before pixels, `<= 128 KB`).
+- **Fail closed (no stack traces, no blank panel)**: Network errors, timeouts, `401`, non-`200`/`304`, short reads, full SD card writes, or corrupt/missing BMPs leave cached `/board/` files and the current panel image untouched and immediately return to deep sleep with the wake timer re-armed.
+- **Token rotated (`401`)**: The device logs `http=401 panel=skipped(401)` and sleeps safely without crashing or blanking the panel. Update `"token"` in `/.crosspoint/dashboard.json` on the SD card to match the server's new token; the next wake recovers automatically.
+- **Corrupt or missing page file**: `hasValidCachedPage` detects missing/corrupt BMPs before `If-None-Match` is sent, forcing a clean re-download into `.part` before replacing `/board/page-{n}.bmp`.
+- **SD card full**: Short writes to `.part` fail cleanly, remove the partial file, leave existing cached pages intact, log `skipped(sd)`, and go back to sleep.
+- **Crash-loop guard**: If a timer wake ever reboots mid-cycle (`rtcState.wakeInProgress != 0`), the next wake clears the latch, logs `skipped(boot_loop_guard)` or `skipped(crash_recovery)`, and falls through safely.
 - **Escape to reader UI**: **Long-press the Home button** (`wasHomeKeyLongPressed`) exits `DashboardActivity` back to the normal Home screen at any time, even if `/board/` is empty or corrupt. In the simulator (or on boards with a physical Back key), holding Back on power-button wake also boots to Home.
-- **Settings controls** (`Settings -> System`):
-  - `Wall Dashboard`: toggle automatic wake sync and dashboard wake routing on/off without erasing credentials
-  - `Open Wall Dashboard`: enter the dashboard viewer immediately from cached pages
 
 ## Diagnostics (`/.crosspoint/dashboard/wake.log`)
 
-Each wake logs one summary line to serial (`[DASH]`) and appends it to `/.crosspoint/dashboard/wake.log` (rotated at 256 KB), including the painted page number and sleep duration:
+Each wake logs one summary line to serial (`[DASH]`) and appends it to `/.crosspoint/dashboard/wake.log` (rotated at 256 KB), recording wake cause, battery percentage, power source, refresh mode, painted page, and sleep duration:
 
 ```text
-2026-12-08T14:44:42Z wake=timer bat=84% bat_drop=1% wifi=ok(1420ms) http=200 bytes=48062 page=2 sleep_s=1800 panel=painted total_ms=4360 awake_s=4.4
+2026-12-08T14:44:42Z wake=timer bat=84% bat_drop=1% pwr=battery wifi=ok(1420ms) http=200 bytes=48062 page=2 refresh=full sleep_s=1800 panel=painted total_ms=4360 awake_s=4.4
 ```

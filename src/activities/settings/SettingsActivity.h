@@ -41,7 +41,10 @@ enum class SettingAction {
   ControlsTouch,
 #if CROSSPOINT_DASHBOARD_UI_ENABLED
   DashboardMode,
+  DashboardOrientation,
+  DashboardFullRefresh,
   OpenDashboard,
+  DashboardDiagnostics,
 #endif
   About,
 };

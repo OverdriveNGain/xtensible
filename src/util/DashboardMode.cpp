@@ -31,14 +31,28 @@
 namespace dashboard {
 namespace {
 
-constexpr char CACHE_DIR[] = "/.crosspoint/dashboard";
-constexpr char WAKE_LOG_PATH[] = "/.crosspoint/dashboard/wake.log";
-constexpr char WAKE_LOG_PREV_PATH[] = "/.crosspoint/dashboard/wake.log.prev";
-
 constexpr size_t MAX_META_BODY_BYTES = 16u * 1024u;
 constexpr size_t MAX_WAKE_LOG_BYTES = 256u * 1024u;
 constexpr unsigned long SYNC_NETWORK_BUDGET_MS = 25000UL;
 constexpr uint64_t HANG_WATCHDOG_US = 45ULL * 1000000ULL;
+
+const char* wakeupReasonToString(const HalGPIO::WakeupReason reason) {
+  switch (reason) {
+    case HalGPIO::WakeupReason::Timer:
+      return "timer";
+    case HalGPIO::WakeupReason::PowerButton:
+      return "power";
+    case HalGPIO::WakeupReason::AfterUSBPower:
+      return "usb";
+    case HalGPIO::WakeupReason::AfterFlash:
+      return "flash";
+    case HalGPIO::WakeupReason::Other:
+    default:
+      return "other";
+  }
+}
+
+const char* currentPowerSource(const HalGPIO& halGpio) { return halGpio.isUsbConnected() ? "usb" : "battery"; }
 
 constexpr uint32_t DASHBOARD_RTC_MAGIC = 0x44415334u;  // 'DAS4'
 
@@ -152,7 +166,7 @@ void appendWakeLogToSd(const char* line) {
 }
 
 void logCycleResult(const WakeLogEntry& entry, const bool writeToSd) {
-  char line[256];
+  char line[320];
   formatWakeLogLine(line, sizeof(line), entry);
   LOG_INF("DASH", "%s", line);
   if (writeToSd) {
@@ -160,7 +174,7 @@ void logCycleResult(const WakeLogEntry& entry, const bool writeToSd) {
   }
 }
 
-bool validateBmpFileAtPath(const char* path, const char*& failReason) {
+bool validateBmpFileAtPath(const char* path, const Orientation expectedOrientation, const char*& failReason) {
   HalFile f;
   if (!Storage.openFileForRead("DASH", path, f)) {
     failReason = "skipped(sd)";
@@ -176,7 +190,8 @@ bool validateBmpFileAtPath(const char* path, const char*& failReason) {
     return false;
   }
 
-  const BmpValidationError err = validate1BitPortraitBmpHeader(header, static_cast<size_t>(readBytes), fileSize);
+  const BmpValidationError err =
+      validate1BitBmpHeader(header, static_cast<size_t>(readBytes), fileSize, expectedOrientation);
   if (err != BmpValidationError::Ok) {
     LOG_ERR("DASH", "BMP validation failed at %s (err=%u, size=%zu)", path, static_cast<unsigned>(err), fileSize);
     failReason = "skipped(bad_bmp)";
@@ -237,6 +252,7 @@ struct MetaInfo {
   uint8_t pageCount = 0;
   uint8_t showPage = 1;
   uint32_t nextWakeSeconds = 0;
+  Orientation orientation = Orientation::Portrait;
   std::string nextPageAt;
   std::array<std::string, MAX_PAGES> inlineEtags;
   std::array<std::string, MAX_PAGES> titles;
@@ -306,15 +322,22 @@ bool parseMetaPayload(const std::string& body, MetaInfo& out) {
     out.nextPageAt = sanitizeHeaderValue(rawNextPageAt, 64u);
   }
 
+  const char* rawOrientation = doc["orientation"].is<const char*>() ? doc["orientation"].as<const char*>() : "";
+  out.orientation = parseOrientation(rawOrientation ? rawOrientation : "", Orientation::Portrait);
+  if (out.orientation == Orientation::Auto) {
+    out.orientation = Orientation::Portrait;
+  }
+
   return true;
 }
 
 template <typename AbortFn>
 bool downloadSinglePage(freeink::SecureHttpClient& http, const Config& cfg, const uint8_t pageNum,
-                        const std::string& prevEtag, const unsigned long netDeadlineMs, const AbortFn& shouldAbort,
-                        std::string& outEtag, size_t& totalBytesReceived, int& lastHttpStatus, const char*& failReason,
-                        char* reasonBuf, const size_t reasonBufSize) {
-  const std::string pageUrl = buildPageBmpUrl(cfg.baseUrl, pageNum);
+                        const Orientation expectedOrientation, const std::string& prevEtag,
+                        const unsigned long netDeadlineMs, const AbortFn& shouldAbort, std::string& outEtag,
+                        size_t& totalBytesReceived, int& lastHttpStatus, const char*& failReason, char* reasonBuf,
+                        const size_t reasonBufSize) {
+  const std::string pageUrl = buildPageBmpUrl(cfg.baseUrl, pageNum, cfg.orientation);
   if (pageUrl.empty()) {
     failReason = "skipped(cfg)";
     return false;
@@ -348,7 +371,7 @@ bool downloadSinglePage(freeink::SecureHttpClient& http, const Config& cfg, cons
   if (!cfg.token.empty()) {
     http.addHeader("X-Board-Token", cfg.token);
   }
-  if (!prevEtag.empty() && hasValidCachedPage(pageNum)) {
+  if (!prevEtag.empty() && hasValidCachedPage(pageNum, expectedOrientation)) {
     http.addHeader("If-None-Match", prevEtag);
   }
 
@@ -397,7 +420,7 @@ bool downloadSinglePage(freeink::SecureHttpClient& http, const Config& cfg, cons
   if (status == 304) {
     if (Storage.exists(partPath)) Storage.remove(partPath);
     outEtag = prevEtag;
-    return hasValidCachedPage(pageNum);
+    return hasValidCachedPage(pageNum, expectedOrientation);
   }
 
   const bool complete = http.responseComplete();
@@ -438,7 +461,7 @@ bool downloadSinglePage(freeink::SecureHttpClient& http, const Config& cfg, cons
     return false;
   }
 
-  if (!validateBmpFileAtPath(partPath, failReason)) {
+  if (!validateBmpFileAtPath(partPath, expectedOrientation, failReason)) {
     if (Storage.exists(partPath)) Storage.remove(partPath);
     return false;
   }
@@ -458,7 +481,7 @@ bool syncBoardFromServer(const WifiJoinFn joinWifi, WakeLogEntry& logEntry, char
   const Config& cfg = getConfig();
   outSleepSeconds = resolveSleepSeconds(cfg);
 
-  const std::string metaUrl = buildMetaUrl(cfg.baseUrl);
+  const std::string metaUrl = buildMetaUrl(cfg.baseUrl, cfg.orientation);
   if (metaUrl.empty() || !joinWifi) {
     logEntry.wifiResult = "skip_cfg";
     logEntry.panelAction = "skipped(cfg)";
@@ -483,6 +506,8 @@ bool syncBoardFromServer(const WifiJoinFn joinWifi, WakeLogEntry& logEntry, char
     return false;
   }
   logEntry.wifiResult = "ok";
+  const int32_t rawRssi = WiFi.RSSI();
+  const int16_t wifiRssi = (rawRssi < -127 || rawRssi > 0) ? 0 : static_cast<int16_t>(rawRssi);
 
   auto prevState = makeUniqueNoThrow<BoardState>();
   if (!prevState) {
@@ -608,6 +633,9 @@ bool syncBoardFromServer(const WifiJoinFn joinWifi, WakeLogEntry& logEntry, char
           : meta->showPage;
   nextState->nextWakeSeconds = outSleepSeconds;
   nextState->nextPageAt = meta->nextPageAt;
+  nextState->orientation = meta->orientation;
+  nextState->lastWifiRssi = wifiRssi;
+  nextState->lastWakeCause = "timer";
   nextState->titles = meta->titles;
 
   const char* failReason = "skipped(net)";
@@ -617,15 +645,16 @@ bool syncBoardFromServer(const WifiJoinFn joinWifi, WakeLogEntry& logEntry, char
     const std::string& prevEtag = hadPrevState ? prevState->etags[i] : std::string{};
     const std::string& inlineEtag = meta->inlineEtags[i];
 
-    if (!inlineEtag.empty() && !prevEtag.empty() && inlineEtag == prevEtag && hasValidCachedPage(pageNum)) {
+    if (!inlineEtag.empty() && !prevEtag.empty() && inlineEtag == prevEtag &&
+        hasValidCachedPage(pageNum, meta->orientation)) {
       nextState->etags[i] = prevEtag;
       continue;
     }
 
     std::string newEtag;
     int pageStatus = 0;
-    if (!downloadSinglePage(http, cfg, pageNum, prevEtag, netDeadlineMs, shouldAbort, newEtag, logEntry.bytesReceived,
-                            pageStatus, failReason, reasonBuf, reasonBufSize)) {
+    if (!downloadSinglePage(http, cfg, pageNum, meta->orientation, prevEtag, netDeadlineMs, shouldAbort, newEtag,
+                            logEntry.bytesReceived, pageStatus, failReason, reasonBuf, reasonBufSize)) {
       logEntry.httpStatus = pageStatus;
       logEntry.panelAction = failReason;
       http.end();
@@ -656,7 +685,7 @@ bool syncBoardFromServer(const WifiJoinFn joinWifi, WakeLogEntry& logEntry, char
   nextState->lastSyncEpoch = syncEpoch;
   nextState->lastSyncTime = syncTs;
 
-  if (!saveBoardState(*nextState) || !hasValidCachedPage(nextState->showPage)) {
+  if (!saveBoardState(*nextState) || !hasValidCachedPage(nextState->showPage, meta->orientation)) {
     logEntry.panelAction = "skipped(sd)";
     return false;
   }
@@ -692,7 +721,9 @@ void handleStorageFailureOnTimerWake(HalGPIO& gpio) {
   if (batValid) {
     rtcState.lastBatteryPercent = static_cast<int16_t>(bat);
   }
+  entry.powerSource = currentPowerSource(gpio);
   entry.wifiResult = "skip";
+  entry.refreshMode = "none";
   entry.sleepSeconds = sleepSec;
   entry.panelAction = "skipped(sd_mount)";
   entry.totalMs = millis();
@@ -708,6 +739,8 @@ void handleStorageFailureOnTimerWake(HalGPIO& gpio) {
 void onBootWithStorage(const HalGPIO::WakeupReason wakeupReason, const bool rebootedFromPanic) {
   initRtcStateIfInvalid();
   reloadConfig();
+  const char* wakeCause = wakeupReasonToString(wakeupReason);
+  setLastWakeCause(wakeCause);
 
   if (wakeupReason != HalGPIO::WakeupReason::Timer && rtcState.wakeInProgress != 0) {
     LOG_ERR("DASH", "Recovered from incomplete timer wake (reset=%d, panic=%d)", static_cast<int>(esp_reset_reason()),
@@ -719,9 +752,35 @@ void onBootWithStorage(const HalGPIO::WakeupReason wakeupReason, const bool rebo
     WakeLogEntry entry;
     entry.timestamp = ts;
     entry.wakeCause = "recovery";
+    entry.powerSource = currentPowerSource(gpio);
     entry.wifiResult = "skip";
+    entry.refreshMode = "none";
     entry.sleepSeconds = resolveSleepSeconds(getConfig());
     entry.panelAction = "skipped(crash_recovery)";
+    entry.totalMs = millis();
+    logCycleResult(entry, /*writeToSd=*/true);
+  } else if (wakeupReason != HalGPIO::WakeupReason::Timer && getConfig().enabled) {
+    char ts[28];
+    formatUtcTimestamp(ts, sizeof(ts));
+    uint16_t bat = 0;
+    const bool batValid = powerManager.readBatteryPercentage(bat);
+    WakeLogEntry entry;
+    entry.timestamp = ts;
+    entry.wakeCause = wakeCause;
+    entry.batteryValid = batValid;
+    entry.batteryPercent = bat;
+    if (batValid && rtcState.lastBatteryPercent >= 0) {
+      entry.hasBatteryDrop = true;
+      entry.batteryDropPercent = static_cast<int>(rtcState.lastBatteryPercent) - static_cast<int>(bat);
+    }
+    if (batValid) {
+      rtcState.lastBatteryPercent = static_cast<int16_t>(bat);
+    }
+    entry.powerSource = currentPowerSource(gpio);
+    entry.wifiResult = "skip";
+    entry.refreshMode = "full";
+    entry.sleepSeconds = resolveSleepSeconds(getConfig());
+    entry.panelAction = "interactive";
     entry.totalMs = millis();
     logCycleResult(entry, /*writeToSd=*/true);
   }
@@ -765,6 +824,8 @@ void runTimerWake(HalGPIO& gpio, GfxRenderer& renderer, const PrepareDisplayFn p
   WakeLogEntry logEntry;
   logEntry.timestamp = ts;
   logEntry.wakeCause = "timer";
+  logEntry.powerSource = currentPowerSource(gpio);
+  logEntry.refreshMode = "none";
 
   uint16_t bat = 0;
   const bool batValid = powerManager.readBatteryPercentage(bat);
@@ -802,10 +863,13 @@ void runTimerWake(HalGPIO& gpio, GfxRenderer& renderer, const PrepareDisplayFn p
     if (prepareDisplay) {
       prepareDisplay();
     }
-    if (DashboardActivity::drawPageToRenderer(renderer, *newState, newState->showPage, HalDisplay::HALF_REFRESH)) {
+    if (DashboardActivity::drawPageToRenderer(renderer, *newState, newState->showPage, HalDisplay::FULL_REFRESH,
+                                              /*failClosedOnMissingBmp=*/true)) {
       logEntry.paintedPage = newState->showPage;
+      logEntry.refreshMode = "full";
       logEntry.panelAction = "painted";
     } else {
+      logEntry.refreshMode = "none";
       logEntry.panelAction = "skipped(render_fail)";
     }
     display.deepSleep();

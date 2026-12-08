@@ -7,6 +7,7 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace dashboard {
 
@@ -16,6 +17,9 @@ inline constexpr uint32_t MAX_INTERVAL_SECONDS = 24u * 3600u;
 inline constexpr uint8_t DEFAULT_MIN_BATTERY_PERCENT = 20u;
 inline constexpr uint8_t MIN_BATTERY_FLOOR_PERCENT = 20u;
 inline constexpr uint8_t MAX_BATTERY_FLOOR_PERCENT = 50u;
+inline constexpr uint8_t DEFAULT_FULL_REFRESH_EVERY = 8u;
+inline constexpr uint8_t MIN_FULL_REFRESH_EVERY = 1u;
+inline constexpr uint8_t MAX_FULL_REFRESH_EVERY = 50u;
 inline constexpr uint8_t MAX_PAGES = 16u;
 inline constexpr int INDICATOR_BAR_HEIGHT = 24;
 
@@ -23,6 +27,9 @@ inline constexpr size_t MAX_BMP_BYTES = 128u * 1024u;
 inline constexpr int EXPECTED_BMP_WIDTH = 480;
 inline constexpr int EXPECTED_BMP_HEIGHT = 800;
 inline constexpr int EXPECTED_BMP_STRIDE = 60;
+inline constexpr int LANDSCAPE_BMP_WIDTH = 800;
+inline constexpr int LANDSCAPE_BMP_HEIGHT = 480;
+inline constexpr int LANDSCAPE_BMP_STRIDE = 100;
 inline constexpr size_t EXPECTED_BMP_PIXEL_BYTES =
     static_cast<size_t>(EXPECTED_BMP_STRIDE) * static_cast<size_t>(EXPECTED_BMP_HEIGHT);
 inline constexpr size_t MIN_BMP_HEADER_BYTES = 54u;
@@ -31,12 +38,66 @@ inline constexpr size_t MAX_URL_LEN = 256u;
 inline constexpr size_t MAX_TOKEN_LEN = 256u;
 inline constexpr size_t MAX_ETAG_LEN = 128u;
 
+enum class Orientation : uint8_t {
+  Auto = 0,
+  Portrait = 1,
+  Landscape = 2,
+};
+
+inline const char* orientationToString(const Orientation orientation) {
+  switch (orientation) {
+    case Orientation::Auto:
+      return "auto";
+    case Orientation::Portrait:
+      return "portrait";
+    case Orientation::Landscape:
+      return "landscape";
+  }
+  return "auto";
+}
+
+inline Orientation parseOrientation(const std::string_view raw, const Orientation fallback = Orientation::Auto) {
+  auto iequals = [](const std::string_view a, const std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+      const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] + ('a' - 'A')) : a[i];
+      if (ca != b[i]) return false;
+    }
+    return true;
+  };
+  if (iequals(raw, "portrait")) return Orientation::Portrait;
+  if (iequals(raw, "landscape")) return Orientation::Landscape;
+  if (iequals(raw, "auto")) return Orientation::Auto;
+  return fallback;
+}
+
+inline Orientation resolveCanvasOrientation(const Orientation stateOrientation, const Orientation configOrientation) {
+  if (configOrientation == Orientation::Portrait || configOrientation == Orientation::Landscape) {
+    return configOrientation;
+  }
+  return (stateOrientation == Orientation::Landscape) ? Orientation::Landscape : Orientation::Portrait;
+}
+
+inline void expectedBmpDimensions(const Orientation canvasOrientation, int& width, int& height, int& stride) {
+  if (canvasOrientation == Orientation::Landscape) {
+    width = LANDSCAPE_BMP_WIDTH;
+    height = LANDSCAPE_BMP_HEIGHT;
+    stride = LANDSCAPE_BMP_STRIDE;
+  } else {
+    width = EXPECTED_BMP_WIDTH;
+    height = EXPECTED_BMP_HEIGHT;
+    stride = EXPECTED_BMP_STRIDE;
+  }
+}
+
 struct Config {
   bool enabled = false;
   std::string baseUrl;
   std::string token;
   uint32_t intervalSeconds = DEFAULT_INTERVAL_SECONDS;
   uint8_t minBatteryPercent = DEFAULT_MIN_BATTERY_PERCENT;
+  Orientation orientation = Orientation::Auto;
+  uint8_t fullRefreshEvery = DEFAULT_FULL_REFRESH_EVERY;
 };
 
 struct BoardState {
@@ -47,6 +108,9 @@ struct BoardState {
   std::string nextPageAt;
   uint64_t lastSyncEpoch = 0;
   std::string lastSyncTime;
+  Orientation orientation = Orientation::Portrait;
+  int16_t lastWifiRssi = 0;
+  std::string lastWakeCause;
   std::array<std::string, MAX_PAGES> etags;
   std::array<std::string, MAX_PAGES> titles;
 };
@@ -66,6 +130,26 @@ inline uint8_t clampMinBatteryPercent(const int rawPercent) {
   if (rawPercent < MIN_BATTERY_FLOOR_PERCENT) return MIN_BATTERY_FLOOR_PERCENT;
   if (rawPercent > MAX_BATTERY_FLOOR_PERCENT) return MAX_BATTERY_FLOOR_PERCENT;
   return static_cast<uint8_t>(rawPercent);
+}
+
+inline uint8_t clampFullRefreshEvery(const int rawEvery) {
+  if (rawEvery <= 0) return DEFAULT_FULL_REFRESH_EVERY;
+  if (rawEvery > static_cast<int>(MAX_FULL_REFRESH_EVERY)) return MAX_FULL_REFRESH_EVERY;
+  return static_cast<uint8_t>(rawEvery);
+}
+
+struct FlipRefreshDecision {
+  bool fullRefresh = false;
+  uint8_t nextFlipCount = 0;
+};
+
+inline FlipRefreshDecision nextFlipRefresh(const uint8_t currentFlipCount, const uint8_t fullRefreshEvery) {
+  const uint8_t limit = clampFullRefreshEvery(fullRefreshEvery);
+  const uint16_t next = static_cast<uint16_t>(currentFlipCount) + 1u;
+  if (next >= static_cast<uint16_t>(limit)) {
+    return {true, 0u};
+  }
+  return {false, static_cast<uint8_t>(next)};
 }
 
 inline uint8_t clampPage(const int page, const uint8_t pageCount) {
@@ -124,19 +208,36 @@ inline std::string appendBoardPath(std::string_view baseUrl, const std::string_v
   return out;
 }
 
+inline std::string appendOrientationQuery(std::string url, const Orientation configOrientation) {
+  if (url.empty()) return url;
+  if (configOrientation == Orientation::Portrait) {
+    url.append("?orientation=portrait");
+  } else if (configOrientation == Orientation::Landscape) {
+    url.append("?orientation=landscape");
+  }
+  return url;
+}
+
 inline std::string buildTestBmpUrl(const std::string_view baseUrl) {
   return appendBoardPath(baseUrl, "/api/v1/board/test.bmp");
 }
 
-inline std::string buildMetaUrl(const std::string_view baseUrl) {
-  return appendBoardPath(baseUrl, "/api/v1/board/meta");
+inline std::string buildMetaUrl(const std::string_view baseUrl, const Orientation configOrientation) {
+  return appendOrientationQuery(appendBoardPath(baseUrl, "/api/v1/board/meta"), configOrientation);
 }
 
-inline std::string buildPageBmpUrl(const std::string_view baseUrl, const uint8_t pageNum) {
+inline std::string buildMetaUrl(const std::string_view baseUrl) { return buildMetaUrl(baseUrl, Orientation::Auto); }
+
+inline std::string buildPageBmpUrl(const std::string_view baseUrl, const uint8_t pageNum,
+                                   const Orientation configOrientation) {
   if (pageNum == 0u || pageNum > MAX_PAGES) return {};
   char suffix[32];
   std::snprintf(suffix, sizeof(suffix), "/api/v1/board/page/%u.bmp", static_cast<unsigned>(pageNum));
-  return appendBoardPath(baseUrl, suffix);
+  return appendOrientationQuery(appendBoardPath(baseUrl, suffix), configOrientation);
+}
+
+inline std::string buildPageBmpUrl(const std::string_view baseUrl, const uint8_t pageNum) {
+  return buildPageBmpUrl(baseUrl, pageNum, Orientation::Auto);
 }
 
 inline bool buildPageFilePath(const uint8_t pageNum, char* buf, const size_t bufSize) {
@@ -188,8 +289,8 @@ inline uint32_t readLe32(const uint8_t* p) {
          (static_cast<uint32_t>(p[3]) << 24);
 }
 
-inline BmpValidationError validate1BitPortraitBmpHeader(const uint8_t* header, const size_t headerLen,
-                                                        const size_t fileSize) {
+inline BmpValidationError validate1BitBmpHeader(const uint8_t* header, const size_t headerLen, const size_t fileSize,
+                                                const Orientation expectedOrientation) {
   if (!header || headerLen < MIN_BMP_HEADER_BYTES || fileSize < 62u) {
     return BmpValidationError::TooSmall;
   }
@@ -208,9 +309,15 @@ inline BmpValidationError validate1BitPortraitBmpHeader(const uint8_t* header, c
     return BmpValidationError::BadDibSize;
   }
 
+  int expectedW = 0;
+  int expectedH = 0;
+  int expectedStride = 0;
+  expectedBmpDimensions(expectedOrientation, expectedW, expectedH, expectedStride);
+  (void)expectedStride;
+
   const int32_t biWidth = static_cast<int32_t>(readLe32(header + 18));
   const int32_t biHeight = static_cast<int32_t>(readLe32(header + 22));
-  if (biWidth != EXPECTED_BMP_WIDTH || (biHeight != EXPECTED_BMP_HEIGHT && biHeight != -EXPECTED_BMP_HEIGHT)) {
+  if (biWidth != expectedW || (biHeight != expectedH && biHeight != -expectedH)) {
     return BmpValidationError::BadDimensions;
   }
 
@@ -247,6 +354,29 @@ inline BmpValidationError validate1BitPortraitBmpHeader(const uint8_t* header, c
   return BmpValidationError::Ok;
 }
 
+inline BmpValidationError validate1BitPortraitBmpHeader(const uint8_t* header, const size_t headerLen,
+                                                        const size_t fileSize) {
+  return validate1BitBmpHeader(header, headerLen, fileSize, Orientation::Portrait);
+}
+
+inline BmpValidationError detectBmpOrientation(const uint8_t* header, const size_t headerLen, const size_t fileSize,
+                                               Orientation& outOrientation) {
+  const BmpValidationError portraitErr = validate1BitBmpHeader(header, headerLen, fileSize, Orientation::Portrait);
+  if (portraitErr == BmpValidationError::Ok) {
+    outOrientation = Orientation::Portrait;
+    return BmpValidationError::Ok;
+  }
+  if (portraitErr != BmpValidationError::BadDimensions) {
+    return portraitErr;
+  }
+  const BmpValidationError landscapeErr = validate1BitBmpHeader(header, headerLen, fileSize, Orientation::Landscape);
+  if (landscapeErr == BmpValidationError::Ok) {
+    outOrientation = Orientation::Landscape;
+    return BmpValidationError::Ok;
+  }
+  return landscapeErr;
+}
+
 struct WakeLogEntry {
   const char* timestamp = "-";
   const char* wakeCause = "timer";
@@ -254,11 +384,13 @@ struct WakeLogEntry {
   uint16_t batteryPercent = 0;
   bool hasBatteryDrop = false;
   int batteryDropPercent = 0;
+  const char* powerSource = "battery";
   const char* wifiResult = "skip";
   unsigned long wifiMs = 0;
   int httpStatus = 0;
   size_t bytesReceived = 0;
   uint8_t paintedPage = 0;
+  const char* refreshMode = "none";
   uint32_t sleepSeconds = 0;
   const char* panelAction = "skipped";
   unsigned long totalMs = 0;
@@ -292,20 +424,46 @@ inline size_t formatWakeLogLine(char* buf, const size_t bufSize, const WakeLogEn
   const unsigned long awakeSec = tenthsTotal / 10UL;
   const unsigned long awakeTenths = tenthsTotal % 10UL;
 
-  const int written =
-      std::snprintf(buf, bufSize,
-                    "%s wake=%s bat=%s bat_drop=%s wifi=%s(%lums) http=%d bytes=%zu page=%s sleep_s=%lu panel=%s "
-                    "total_ms=%lu awake_s=%lu.%lu",
-                    entry.timestamp ? entry.timestamp : "-", entry.wakeCause ? entry.wakeCause : "timer", batBuf,
-                    dropBuf, entry.wifiResult ? entry.wifiResult : "skip", entry.wifiMs, entry.httpStatus,
-                    entry.bytesReceived, pageBuf, static_cast<unsigned long>(entry.sleepSeconds),
-                    entry.panelAction ? entry.panelAction : "skipped", entry.totalMs, awakeSec, awakeTenths);
+  const int written = std::snprintf(
+      buf, bufSize,
+      "%s wake=%s bat=%s bat_drop=%s pwr=%s wifi=%s(%lums) http=%d bytes=%zu page=%s refresh=%s sleep_s=%lu "
+      "panel=%s total_ms=%lu awake_s=%lu.%lu",
+      entry.timestamp ? entry.timestamp : "-", entry.wakeCause ? entry.wakeCause : "timer", batBuf, dropBuf,
+      entry.powerSource ? entry.powerSource : "battery", entry.wifiResult ? entry.wifiResult : "skip", entry.wifiMs,
+      entry.httpStatus, entry.bytesReceived, pageBuf, entry.refreshMode ? entry.refreshMode : "none",
+      static_cast<unsigned long>(entry.sleepSeconds), entry.panelAction ? entry.panelAction : "skipped", entry.totalMs,
+      awakeSec, awakeTenths);
   if (written < 0) {
     buf[0] = '\0';
     return 0;
   }
   const size_t uWritten = static_cast<size_t>(written);
   return uWritten < bufSize ? uWritten : (bufSize - 1u);
+}
+
+inline std::vector<std::string> extractTailLines(const std::string_view content, const size_t maxLines) {
+  std::vector<std::string> lines;
+  if (maxLines == 0u || content.empty()) return lines;
+
+  size_t pos = 0;
+  while (pos < content.size()) {
+    const size_t nl = content.find('\n', pos);
+    const size_t end = (nl == std::string_view::npos) ? content.size() : nl;
+    size_t len = end - pos;
+    if (len > 0u && content[pos + len - 1u] == '\r') {
+      --len;
+    }
+    if (len > 0u) {
+      lines.emplace_back(content.substr(pos, len));
+    }
+    if (nl == std::string_view::npos) break;
+    pos = nl + 1u;
+  }
+
+  if (lines.size() > maxLines) {
+    lines.erase(lines.begin(), lines.begin() + static_cast<std::ptrdiff_t>(lines.size() - maxLines));
+  }
+  return lines;
 }
 
 }  // namespace dashboard

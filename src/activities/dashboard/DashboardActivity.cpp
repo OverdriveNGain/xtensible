@@ -2,6 +2,7 @@
 
 #if CROSSPOINT_DASHBOARD_UI_ENABLED
 
+#include <Arduino.h>
 #include <Bitmap.h>
 #include <HalDisplay.h>
 #include <HalStorage.h>
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <cstdio>
 
+#include "DashboardDiagnosticsActivity.h"
 #include "fontIds.h"
 #include "util/DashboardStore.h"
 
@@ -126,8 +128,17 @@ void DashboardActivity::onEnter() {
     currentPage = 0u;
   }
 
-  nextRefreshMode = HalDisplay::HALF_REFRESH;
+  flipsSinceFullRefresh = 0u;
+  diagTapCount = 0u;
+  diagFirstTapMs = 0u;
+  nextRefreshMode = HalDisplay::FULL_REFRESH;
   requestUpdate();
+}
+
+void DashboardActivity::onExit() {
+  // Always restore Portrait so Home, Settings, and Diagnostics render normally.
+  renderer.setOrientation(GfxRenderer::Portrait);
+  Activity::onExit();
 }
 
 bool DashboardActivity::handleHomeGesture() {
@@ -136,18 +147,35 @@ bool DashboardActivity::handleHomeGesture() {
   return !mappedInput.wasHomeKeyLongPressed();
 }
 
-void DashboardActivity::selectPage(const uint8_t page, const HalDisplay::RefreshMode refreshMode) {
+void DashboardActivity::selectPage(const uint8_t page) {
   if (boardState.pageCount == 0u) return;
   const uint8_t clamped = dashboard::clampPage(page, boardState.pageCount);
   if (clamped == 0u) return;
 
+  const auto decision = dashboard::nextFlipRefresh(flipsSinceFullRefresh, dashboard::getConfig().fullRefreshEvery);
   {
     RenderLock lock;
     currentPage = clamped;
-    nextRefreshMode = refreshMode;
+    flipsSinceFullRefresh = decision.nextFlipCount;
+    nextRefreshMode = decision.fullRefresh ? HalDisplay::FULL_REFRESH : HalDisplay::FAST_REFRESH;
   }
   dashboard::updateLastDisplayedPage(clamped);
   requestUpdate();
+}
+
+void DashboardActivity::openDiagnostics() {
+  diagTapCount = 0u;
+  diagFirstTapMs = 0u;
+  auto diag = makeUniqueNoThrow<DashboardDiagnosticsActivity>(renderer, mappedInput, currentPage);
+  if (!diag) {
+    LOG_ERR("DASH", "OOM: DashboardDiagnosticsActivity");
+    return;
+  }
+  startActivityForResult(std::move(diag), [this](const ActivityResult&) {
+    flipsSinceFullRefresh = 0u;
+    nextRefreshMode = HalDisplay::FULL_REFRESH;
+    requestUpdate();
+  });
 }
 
 void DashboardActivity::loop() {
@@ -159,32 +187,122 @@ void DashboardActivity::loop() {
 
   const auto swipe = mappedInput.wasSwipe();
   if (swipe == MappedInputManager::SwipeDir::Left) {
-    selectPage(dashboard::nextPage(currentPage, boardState.pageCount), HalDisplay::FAST_REFRESH);
+    selectPage(dashboard::nextPage(currentPage, boardState.pageCount));
     return;
   }
   if (swipe == MappedInputManager::SwipeDir::Right) {
-    selectPage(dashboard::prevPage(currentPage, boardState.pageCount), HalDisplay::FAST_REFRESH);
+    selectPage(dashboard::prevPage(currentPage, boardState.pageCount));
     return;
+  }
+
+  int longX = 0;
+  int longY = 0;
+  if (mappedInput.wasScreenLongPress(longX, longY)) {
+    const int screenH = renderer.getScreenHeight();
+    if (longY >= screenH - dashboard::INDICATOR_BAR_HEIGHT) {
+      openDiagnostics();
+      return;
+    }
+  }
+
+  int tapX = 0;
+  int tapY = 0;
+  if (mappedInput.wasScreenTapped(tapX, tapY)) {
+    const int screenW = renderer.getScreenWidth();
+    const int screenH = renderer.getScreenHeight();
+    if (tapY >= screenH - dashboard::INDICATOR_BAR_HEIGHT) {
+      const unsigned long now = millis();
+      if (diagTapCount == 0u || (now - diagFirstTapMs) > 1500UL) {
+        diagTapCount = 1u;
+        diagFirstTapMs = now;
+      } else {
+        ++diagTapCount;
+      }
+      if (diagTapCount >= 3u) {
+        openDiagnostics();
+      }
+      return;
+    }
+
+    diagTapCount = 0u;
+    if (tapX < screenW / 3) {
+      selectPage(dashboard::prevPage(currentPage, boardState.pageCount));
+      return;
+    }
+    if (tapX >= (screenW * 2) / 3) {
+      selectPage(dashboard::nextPage(currentPage, boardState.pageCount));
+      return;
+    }
   }
 
   if (mappedInput.wasReleased(MappedInputManager::Button::PageForward) ||
       mappedInput.wasReleased(MappedInputManager::Button::Right)) {
-    selectPage(dashboard::nextPage(currentPage, boardState.pageCount), HalDisplay::FAST_REFRESH);
+    selectPage(dashboard::nextPage(currentPage, boardState.pageCount));
     return;
   }
   if (mappedInput.wasReleased(MappedInputManager::Button::PageBack) ||
       mappedInput.wasReleased(MappedInputManager::Button::Left)) {
-    selectPage(dashboard::prevPage(currentPage, boardState.pageCount), HalDisplay::FAST_REFRESH);
+    selectPage(dashboard::prevPage(currentPage, boardState.pageCount));
     return;
   }
 }
 
 bool DashboardActivity::drawPageToRenderer(GfxRenderer& renderer, const dashboard::BoardState& boardState,
-                                           const uint8_t currentPage, const HalDisplay::RefreshMode refreshMode) {
+                                           const uint8_t currentPage, const HalDisplay::RefreshMode refreshMode,
+                                           const bool failClosedOnMissingBmp) {
   // Keep dashboard BMP and 24 px indicator bar in consistent normal polarity
   // even when reader Night Mode is active.
   display.setInverted(false);
-  renderer.setOrientation(GfxRenderer::Portrait);
+
+  const dashboard::Orientation fallbackOrientation =
+      dashboard::resolveCanvasOrientation(boardState.orientation, dashboard::getConfig().orientation);
+  GfxRenderer::Orientation gfxOrientation = (fallbackOrientation == dashboard::Orientation::Landscape)
+                                                ? GfxRenderer::LandscapeCounterClockwise
+                                                : GfxRenderer::Portrait;
+
+  HalFile file;
+  std::unique_ptr<Bitmap> bitmap;
+  bool validBmp = false;
+
+  if (boardState.pageCount > 0u && currentPage >= 1u && currentPage <= boardState.pageCount) {
+    char path[48];
+    if (dashboard::buildPageFilePath(currentPage, path, sizeof(path))) {
+      if (Storage.openFileForRead("DASH", path, file)) {
+        bitmap = makeUniqueNoThrow<Bitmap>(file, false, false);
+        if (!bitmap) {
+          LOG_ERR("DASH", "OOM: Bitmap (%zu bytes)", sizeof(Bitmap));
+        } else if (bitmap->parseHeaders() == BmpReaderError::Ok && bitmap->is1Bit()) {
+          if (bitmap->getWidth() == dashboard::LANDSCAPE_BMP_WIDTH &&
+              bitmap->getHeight() == dashboard::LANDSCAPE_BMP_HEIGHT) {
+            // Native 800x480 panel scan (LandscapeCounterClockwise): no device rotation math.
+            gfxOrientation = GfxRenderer::LandscapeCounterClockwise;
+            validBmp = true;
+          } else if (bitmap->getWidth() == dashboard::EXPECTED_BMP_WIDTH &&
+                     bitmap->getHeight() == dashboard::EXPECTED_BMP_HEIGHT) {
+            gfxOrientation = GfxRenderer::Portrait;
+            validBmp = true;
+          } else {
+            LOG_ERR("DASH", "Unexpected dashboard BMP dimensions %dx%d at %s", bitmap->getWidth(), bitmap->getHeight(),
+                    path);
+          }
+        } else {
+          LOG_ERR("DASH", "Invalid dashboard BMP at %s", path);
+        }
+        if (!validBmp) {
+          bitmap.reset();
+          file.close();
+        }
+      } else {
+        LOG_ERR("DASH", "Missing cached page %s", path);
+      }
+    }
+  }
+
+  if (!validBmp && failClosedOnMissingBmp) {
+    return false;
+  }
+
+  renderer.setOrientation(gfxOrientation);
   renderer.setRenderMode(GfxRenderer::BW);
   renderer.clearScreen(0xFF);
 
@@ -192,29 +310,18 @@ bool DashboardActivity::drawPageToRenderer(GfxRenderer& renderer, const dashboar
   const int screenH = renderer.getScreenHeight();
   bool paintedBmp = false;
 
-  if (boardState.pageCount > 0u && currentPage >= 1u && currentPage <= boardState.pageCount) {
-    char path[48];
-    if (dashboard::buildPageFilePath(currentPage, path, sizeof(path))) {
-      HalFile file;
-      if (Storage.openFileForRead("DASH", path, file)) {
-        auto bitmap = makeUniqueNoThrow<Bitmap>(file, false, false);
-        if (!bitmap) {
-          LOG_ERR("DASH", "OOM: Bitmap (%zu bytes)", sizeof(Bitmap));
-        } else if (bitmap->parseHeaders() == BmpReaderError::Ok && bitmap->is1Bit()) {
-          const int x = (bitmap->getWidth() < screenW) ? (screenW - bitmap->getWidth()) / 2 : 0;
-          const int y = (bitmap->getHeight() < screenH) ? (screenH - bitmap->getHeight()) / 2 : 0;
-          paintedBmp = renderer.drawBitmap(*bitmap, x, y, screenW, screenH, 0, 0);
-        } else {
-          LOG_ERR("DASH", "Invalid dashboard BMP at %s", path);
-        }
-        file.close();
-      } else {
-        LOG_ERR("DASH", "Missing cached page %s", path);
-      }
-    }
+  if (validBmp && bitmap) {
+    const int x = (bitmap->getWidth() < screenW) ? (screenW - bitmap->getWidth()) / 2 : 0;
+    const int y = (bitmap->getHeight() < screenH) ? (screenH - bitmap->getHeight()) / 2 : 0;
+    paintedBmp = renderer.drawBitmap(*bitmap, x, y, screenW, screenH, 0, 0);
+    bitmap.reset();
+    file.close();
   }
 
   if (!paintedBmp) {
+    if (failClosedOnMissingBmp) {
+      return false;
+    }
     renderer.drawCenteredText(UI_12_FONT_ID, screenH / 2 - 20, "Dashboard empty", true);
     renderer.drawCenteredText(UI_10_FONT_ID, screenH / 2 + 12, "Hold Home to exit", true);
   }

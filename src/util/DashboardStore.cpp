@@ -7,6 +7,7 @@
 #include <Memory.h>
 #include <StreamingJsonParser.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,9 +19,11 @@ namespace {
 constexpr size_t MAX_CONFIG_FILE_BYTES = 4096u;
 constexpr size_t MAX_STATE_FILE_BYTES = 8192u;
 constexpr size_t MAX_TITLE_LEN = 64u;
+constexpr size_t WAKE_LOG_TAIL_READ_BYTES = 2048u;
 
 Config gConfig;
 bool gConfigLoaded = false;
+char gLastWakeCause[24] = "unknown";
 
 bool parseUint64(const char* s, const size_t len, uint64_t& out) {
   if (!s || len == 0u || len > 20u) return false;
@@ -149,6 +152,8 @@ bool loadConfigFromDisk(Config& out) {
           p->cfg->baseUrl = sanitizeHeaderValue(sv, MAX_URL_LEN);
         } else if (p->key == "token") {
           p->cfg->token = sanitizeHeaderValue(sv, MAX_TOKEN_LEN);
+        } else if (p->key == "orientation") {
+          p->cfg->orientation = parseOrientation(sv, Orientation::Auto);
         }
       },
       [](void* c, const char* v, const size_t len) {
@@ -163,6 +168,11 @@ bool loadConfigFromDisk(Config& out) {
           int val = DEFAULT_MIN_BATTERY_PERCENT;
           if (parseIntChecked(v, len, val)) {
             p->cfg->minBatteryPercent = clampMinBatteryPercent(val);
+          }
+        } else if (p->key == "fullRefreshEvery" || p->key == "full_refresh_every") {
+          int val = DEFAULT_FULL_REFRESH_EVERY;
+          if (parseIntChecked(v, len, val)) {
+            p->cfg->fullRefreshEvery = clampFullRefreshEvery(val);
           }
         }
       },
@@ -251,6 +261,16 @@ bool saveConfig(const Config& cfg) {
     json.append(",\"minBatteryPercent\":");
     json.append(numBuf);
   }
+  if (cfg.orientation != Orientation::Auto) {
+    json.append(",\"orientation\":");
+    appendJsonString(json, orientationToString(cfg.orientation));
+  }
+  if (cfg.fullRefreshEvery != DEFAULT_FULL_REFRESH_EVERY) {
+    char numBuf[12];
+    std::snprintf(numBuf, sizeof(numBuf), "%u", static_cast<unsigned>(clampFullRefreshEvery(cfg.fullRefreshEvery)));
+    json.append(",\"fullRefreshEvery\":");
+    json.append(numBuf);
+  }
   json.push_back('}');
 
   if (!atomicWriteFile(CONFIG_DIR, CONFIG_TMP_PATH, CONFIG_PATH, json)) {
@@ -270,6 +290,20 @@ bool setEnabled(const bool enabled) {
   ensureConfigLoaded();
   Config next = gConfig;
   next.enabled = enabled;
+  return saveConfig(next);
+}
+
+bool setOrientation(const Orientation orientation) {
+  ensureConfigLoaded();
+  Config next = gConfig;
+  next.orientation = orientation;
+  return saveConfig(next);
+}
+
+bool setFullRefreshEvery(const uint8_t fullRefreshEvery) {
+  ensureConfigLoaded();
+  Config next = gConfig;
+  next.fullRefreshEvery = clampFullRefreshEvery(fullRefreshEvery);
   return saveConfig(next);
 }
 
@@ -308,6 +342,10 @@ bool loadBoardState(BoardState& out) {
             p->state->lastSyncTime = sanitizeHeaderValue(sv, 64u);
           } else if (p->key == "nextPageAt" || p->key == "next_page_at") {
             p->state->nextPageAt = sanitizeHeaderValue(sv, 64u);
+          } else if (p->key == "orientation") {
+            p->state->orientation = parseOrientation(sv, Orientation::Portrait);
+          } else if (p->key == "lastWakeCause" || p->key == "last_wake_cause") {
+            p->state->lastWakeCause = sanitizeHeaderValue(sv, 24u);
           }
         }
       },
@@ -332,6 +370,11 @@ bool loadBoardState(BoardState& out) {
           }
         } else if (p->key == "lastSyncEpoch" || p->key == "last_sync_epoch") {
           parseUint64(v, len, p->state->lastSyncEpoch);
+        } else if (p->key == "lastWifiRssi" || p->key == "last_wifi_rssi") {
+          int rssi = 0;
+          if (parseIntChecked(v, len, rssi) && rssi >= -127 && rssi <= 0) {
+            p->state->lastWifiRssi = static_cast<int16_t>(rssi);
+          }
         }
       },
       [](void*, bool) {},
@@ -378,31 +421,37 @@ bool loadBoardState(BoardState& out) {
 }
 
 bool saveBoardState(const BoardState& state) {
-  const uint8_t count = (state.pageCount > MAX_PAGES) ? MAX_PAGES : state.pageCount;
+  const uint8_t count = std::min(state.pageCount, MAX_PAGES);
   const uint8_t show = clampPage(state.showPage, count);
   const uint8_t last = clampPage(state.lastDisplayedPage, count);
 
   std::string json;
   json.reserve(640u + static_cast<size_t>(count) * 128u);
-  char hdrBuf[160];
+  char hdrBuf[192];
   std::snprintf(hdrBuf, sizeof(hdrBuf),
                 "{\"pageCount\":%u,\"showPage\":%u,\"lastDisplayedPage\":%u,\"nextWakeSeconds\":%lu,"
-                "\"lastSyncEpoch\":%llu,\"nextPageAt\":",
+                "\"lastSyncEpoch\":%llu,\"lastWifiRssi\":%d,\"nextPageAt\":",
                 static_cast<unsigned>(count), static_cast<unsigned>(show), static_cast<unsigned>(last),
-                static_cast<unsigned long>(state.nextWakeSeconds),
-                static_cast<unsigned long long>(state.lastSyncEpoch));
+                static_cast<unsigned long>(state.nextWakeSeconds), static_cast<unsigned long long>(state.lastSyncEpoch),
+                static_cast<int>(state.lastWifiRssi));
   json.append(hdrBuf);
   appendJsonString(json, state.nextPageAt);
   json.append(",\"lastSyncTime\":");
   appendJsonString(json, state.lastSyncTime);
+  json.append(",\"orientation\":");
+  appendJsonString(json, orientationToString(resolveCanvasOrientation(state.orientation, Orientation::Auto)));
+  if (!state.lastWakeCause.empty()) {
+    json.append(",\"lastWakeCause\":");
+    appendJsonString(json, state.lastWakeCause);
+  }
 
   json.append(",\"etags\":[");
-  for (uint8_t i = 0; i < count; ++i) {
+  for (size_t i = 0; i < count; ++i) {
     if (i > 0u) json.push_back(',');
     appendJsonString(json, state.etags[i]);
   }
   json.append("],\"titles\":[");
-  for (uint8_t i = 0; i < count; ++i) {
+  for (size_t i = 0; i < count; ++i) {
     if (i > 0u) json.push_back(',');
     appendJsonString(json, state.titles[i]);
   }
@@ -424,7 +473,7 @@ bool updateLastDisplayedPage(const uint8_t page) {
   return saveBoardState(*state);
 }
 
-bool hasValidCachedPage(const uint8_t pageNum) {
+bool hasValidCachedPage(const uint8_t pageNum, const Orientation expectedOrientation) {
   char path[48];
   if (!buildPageFilePath(pageNum, path, sizeof(path))) {
     return false;
@@ -437,8 +486,59 @@ bool hasValidCachedPage(const uint8_t pageNum) {
   uint8_t hdr[MIN_BMP_HEADER_BYTES] = {};
   const size_t n = file.read(hdr, sizeof(hdr));
   file.close();
-  return validate1BitPortraitBmpHeader(hdr, n, fileSize) == BmpValidationError::Ok;
+  if (expectedOrientation == Orientation::Auto) {
+    Orientation detected = Orientation::Portrait;
+    return detectBmpOrientation(hdr, n, fileSize, detected) == BmpValidationError::Ok;
+  }
+  return validate1BitBmpHeader(hdr, n, fileSize, expectedOrientation) == BmpValidationError::Ok;
 }
+
+std::vector<std::string> readWakeLogTail(const size_t maxLines) {
+  std::vector<std::string> result;
+  if (maxLines == 0u) return result;
+
+  HalFile file;
+  if (!Storage.openFileForRead("DASH", WAKE_LOG_PATH, file)) {
+    return result;
+  }
+  const size_t fileSize = file.fileSize();
+  if (fileSize == 0u) {
+    file.close();
+    return result;
+  }
+
+  const size_t startOffset = (fileSize > WAKE_LOG_TAIL_READ_BYTES) ? (fileSize - WAKE_LOG_TAIL_READ_BYTES) : 0u;
+  const size_t toRead = fileSize - startOffset;
+  if (startOffset > 0u && !file.seek(startOffset)) {
+    file.close();
+    return result;
+  }
+
+  std::string buf(toRead, '\0');
+  const int n = file.read(buf.data(), toRead);
+  file.close();
+  if (n <= 0) {
+    return result;
+  }
+  buf.resize(static_cast<size_t>(n));
+
+  std::string_view view(buf);
+  if (startOffset > 0u) {
+    const size_t firstNl = view.find('\n');
+    if (firstNl == std::string_view::npos) {
+      return result;
+    }
+    view.remove_prefix(firstNl + 1u);
+  }
+  return extractTailLines(view, maxLines);
+}
+
+void setLastWakeCause(const char* cause) {
+  if (!cause || cause[0] == '\0') return;
+  std::snprintf(gLastWakeCause, sizeof(gLastWakeCause), "%s", cause);
+}
+
+const char* getLastWakeCause() { return gLastWakeCause; }
 
 }  // namespace dashboard
 

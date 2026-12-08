@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <vector>
 
 #include "util/DashboardCore.h"
 
@@ -162,38 +163,140 @@ TEST(DashboardCore, FormatsWakeLogLines) {
   painted.batteryPercent = 84;
   painted.hasBatteryDrop = true;
   painted.batteryDropPercent = 1;
+  painted.powerSource = "battery";
   painted.wifiResult = "ok";
   painted.wifiMs = 1420;
   painted.httpStatus = 200;
   painted.bytesReceived = 48062;
   painted.paintedPage = 2;
+  painted.refreshMode = "full";
   painted.sleepSeconds = 1800;
   painted.panelAction = "painted";
   painted.totalMs = 4360;
 
   dashboard::formatWakeLogLine(buf, sizeof(buf), painted);
   EXPECT_STREQ(buf,
-               "2026-12-08T14:44:42Z wake=timer bat=84% bat_drop=1% wifi=ok(1420ms) http=200 bytes=48062 page=2 "
-               "sleep_s=1800 panel=painted total_ms=4360 awake_s=4.4");
+               "2026-12-08T14:44:42Z wake=timer bat=84% bat_drop=1% pwr=battery wifi=ok(1420ms) http=200 "
+               "bytes=48062 page=2 refresh=full sleep_s=1800 panel=painted total_ms=4360 awake_s=4.4");
 
   dashboard::WakeLogEntry skipped;
   skipped.timestamp = "-";
   skipped.wakeCause = "timer";
   skipped.batteryValid = false;
   skipped.hasBatteryDrop = false;
+  skipped.powerSource = "usb";
   skipped.wifiResult = "ok";
   skipped.wifiMs = 950;
   skipped.httpStatus = 304;
   skipped.bytesReceived = 0;
   skipped.paintedPage = 0;
+  skipped.refreshMode = "none";
   skipped.sleepSeconds = 10800;
   skipped.panelAction = "skipped(net)";
   skipped.totalMs = 1840;
 
   dashboard::formatWakeLogLine(buf, sizeof(buf), skipped);
   EXPECT_STREQ(buf,
-               "- wake=timer bat=na bat_drop=na wifi=ok(950ms) http=304 bytes=0 page=na sleep_s=10800 "
-               "panel=skipped(net) total_ms=1840 awake_s=1.8");
+               "- wake=timer bat=na bat_drop=na pwr=usb wifi=ok(950ms) http=304 bytes=0 page=na refresh=none "
+               "sleep_s=10800 panel=skipped(net) total_ms=1840 awake_s=1.8");
+}
+
+TEST(DashboardCore, OrientationParsingResolutionAndUrls) {
+  EXPECT_EQ(dashboard::parseOrientation("portrait"), dashboard::Orientation::Portrait);
+  EXPECT_EQ(dashboard::parseOrientation("LANDSCAPE"), dashboard::Orientation::Landscape);
+  EXPECT_EQ(dashboard::parseOrientation("Auto"), dashboard::Orientation::Auto);
+  EXPECT_EQ(dashboard::parseOrientation("sideways", dashboard::Orientation::Portrait),
+            dashboard::Orientation::Portrait);
+
+  EXPECT_STREQ(dashboard::orientationToString(dashboard::Orientation::Auto), "auto");
+  EXPECT_STREQ(dashboard::orientationToString(dashboard::Orientation::Portrait), "portrait");
+  EXPECT_STREQ(dashboard::orientationToString(dashboard::Orientation::Landscape), "landscape");
+
+  EXPECT_EQ(dashboard::resolveCanvasOrientation(dashboard::Orientation::Landscape, dashboard::Orientation::Auto),
+            dashboard::Orientation::Landscape);
+  EXPECT_EQ(dashboard::resolveCanvasOrientation(dashboard::Orientation::Landscape, dashboard::Orientation::Portrait),
+            dashboard::Orientation::Portrait);
+  EXPECT_EQ(dashboard::resolveCanvasOrientation(dashboard::Orientation::Portrait, dashboard::Orientation::Landscape),
+            dashboard::Orientation::Landscape);
+
+  EXPECT_EQ(dashboard::buildMetaUrl("https://dashboard.example.com/board", dashboard::Orientation::Auto),
+            "https://dashboard.example.com/board/api/v1/board/meta");
+  EXPECT_EQ(dashboard::buildMetaUrl("https://dashboard.example.com/board", dashboard::Orientation::Landscape),
+            "https://dashboard.example.com/board/api/v1/board/meta?orientation=landscape");
+  EXPECT_EQ(dashboard::buildPageBmpUrl("https://dashboard.example.com/board", 2, dashboard::Orientation::Portrait),
+            "https://dashboard.example.com/board/api/v1/board/page/2.bmp?orientation=portrait");
+}
+
+TEST(DashboardCore, ValidatesLandscapeAndDetectsBmpOrientation) {
+  const auto landscapeBottomUp = makeBmpHeader(62, 40, 800, 480, 1, 1, 0, 0);
+  const auto landscapeTopDown = makeBmpHeader(62, 40, 800, -480, 1, 1, 0, 2);
+  const auto portrait = makeBmpHeader(62, 40, 480, 800, 1, 1, 0, 0);
+
+  EXPECT_EQ(dashboard::validate1BitBmpHeader(landscapeBottomUp.data(), landscapeBottomUp.size(), 48062,
+                                             dashboard::Orientation::Landscape),
+            dashboard::BmpValidationError::Ok);
+  EXPECT_EQ(dashboard::validate1BitBmpHeader(landscapeTopDown.data(), landscapeTopDown.size(), 48062,
+                                             dashboard::Orientation::Landscape),
+            dashboard::BmpValidationError::Ok);
+  EXPECT_EQ(
+      dashboard::validate1BitBmpHeader(portrait.data(), portrait.size(), 48062, dashboard::Orientation::Landscape),
+      dashboard::BmpValidationError::BadDimensions);
+
+  dashboard::Orientation detected = dashboard::Orientation::Auto;
+  EXPECT_EQ(dashboard::detectBmpOrientation(landscapeBottomUp.data(), landscapeBottomUp.size(), 48062, detected),
+            dashboard::BmpValidationError::Ok);
+  EXPECT_EQ(detected, dashboard::Orientation::Landscape);
+
+  EXPECT_EQ(dashboard::detectBmpOrientation(portrait.data(), portrait.size(), 48062, detected),
+            dashboard::BmpValidationError::Ok);
+  EXPECT_EQ(detected, dashboard::Orientation::Portrait);
+
+  const auto zeroBytes = makeBmpHeader(62, 40, 800, 480, 1, 1, 0, 0);
+  EXPECT_EQ(dashboard::detectBmpOrientation(zeroBytes.data(), zeroBytes.size(), 0, detected),
+            dashboard::BmpValidationError::TooSmall);
+}
+
+TEST(DashboardCore, RefreshPolicyTwentyFlipSoak) {
+  EXPECT_EQ(dashboard::clampFullRefreshEvery(0), 8u);
+  EXPECT_EQ(dashboard::clampFullRefreshEvery(-3), 8u);
+  EXPECT_EQ(dashboard::clampFullRefreshEvery(1), 1u);
+  EXPECT_EQ(dashboard::clampFullRefreshEvery(99), 50u);
+
+  uint8_t flipCount = 0;
+  std::vector<int> fullFlips;
+  for (int flip = 1; flip <= 20; ++flip) {
+    const auto decision = dashboard::nextFlipRefresh(flipCount, 8);
+    flipCount = decision.nextFlipCount;
+    if (decision.fullRefresh) {
+      fullFlips.push_back(flip);
+    }
+  }
+  ASSERT_EQ(fullFlips.size(), 2u);
+  EXPECT_EQ(fullFlips[0], 8);
+  EXPECT_EQ(fullFlips[1], 16);
+
+  // N=1 always triggers full refresh on every flip.
+  flipCount = 0;
+  for (int flip = 1; flip <= 5; ++flip) {
+    const auto decision = dashboard::nextFlipRefresh(flipCount, 1);
+    flipCount = decision.nextFlipCount;
+    EXPECT_TRUE(decision.fullRefresh);
+    EXPECT_EQ(flipCount, 0u);
+  }
+}
+
+TEST(DashboardCore, ExtractsWakeLogTailLines) {
+  EXPECT_TRUE(dashboard::extractTailLines("", 5).empty());
+
+  const auto three = dashboard::extractTailLines("line1\r\nline2\nline3\n", 5);
+  ASSERT_EQ(three.size(), 3u);
+  EXPECT_EQ(three[0], "line1");
+  EXPECT_EQ(three[2], "line3");
+
+  const auto seven = dashboard::extractTailLines("l1\nl2\nl3\nl4\nl5\nl6\nl7\n", 5);
+  ASSERT_EQ(seven.size(), 5u);
+  EXPECT_EQ(seven[0], "l3");
+  EXPECT_EQ(seven[4], "l7");
 }
 
 TEST(DashboardCore, WrapsAndClampsPageIndices) {
