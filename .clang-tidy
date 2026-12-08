@@ -1,0 +1,18 @@
+---
+Checks: >
+  -*,
+  clang-analyzer-*,
+  bugprone-*,
+  performance-*,
+  misc-redundant-expression,
+  misc-unused-using-decls,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-branch-clone,
+  -bugprone-narrowing-conversions,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-exception-escape,
+  -bugprone-throwing-static-initialization,
+  -bugprone-signed-bitwise
+HeaderFilterRegex: '^(src|lib/(?!uzlib/|miniz/third_party/|EpdFont/builtinFonts/|Epub/Epub/hyphenation/generated/)).*'
+FormatStyle: file
+...

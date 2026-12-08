@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${REPO_ROOT}"
+
+RUN_ALL_TIDY=0
+for arg in "$@"; do
+  case "${arg}" in
+    --all)
+      RUN_ALL_TIDY=1
+      ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: ./bin/verify [--all]
+
+Runs formatting, static analysis, and dual X4 Pro firmware + simulator builds:
+  1. clang-format (--dry-run --Werror)
+  2. pio check -e x4pro (cppcheck)
+  3. clang-tidy against simulator_x4_pro compile_commands.json
+     (changed/untracked src/*.cpp files by default; pass --all for all src/*.cpp)
+  4. pio run -e x4pro (ESP32-S3 X4 Pro firmware)
+  5. pio run -e simulator_x4_pro (macOS SDL2 X4 Pro simulator)
+EOF
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: ${arg}" >&2
+      echo "Run './bin/verify --help' for usage." >&2
+      exit 2
+      ;;
+  esac
+done
+
+# Prefer project-local Python 3.13 pioarduino venv (Homebrew pio uses Python 3.15,
+# which platform-espressif32 rejects).
+if [[ -x "${REPO_ROOT}/.venv/bin/pio" ]]; then
+  PIO_BIN="${REPO_ROOT}/.venv/bin/pio"
+elif command -v pio >/dev/null 2>&1; then
+  PIO_BIN="$(command -v pio)"
+else
+  echo "Error: 'pio' not found (.venv/bin/pio or PATH)." >&2
+  exit 1
+fi
+
+if command -v clang-format-21 >/dev/null 2>&1; then
+  CLANG_FORMAT_BIN="$(command -v clang-format-21)"
+elif command -v clang-format >/dev/null 2>&1; then
+  CLANG_FORMAT_BIN="$(command -v clang-format)"
+elif [[ -x "/opt/homebrew/opt/llvm/bin/clang-format" ]]; then
+  CLANG_FORMAT_BIN="/opt/homebrew/opt/llvm/bin/clang-format"
+else
+  echo "Error: 'clang-format' (>= 21) not found." >&2
+  exit 1
+fi
+
+CLANG_FORMAT_VERSION_RAW="$("${CLANG_FORMAT_BIN}" --version)"
+CLANG_FORMAT_MAJOR="$(printf '%s\n' "${CLANG_FORMAT_VERSION_RAW}" | grep -oE '[0-9]+' | head -n1)"
+if [[ -z "${CLANG_FORMAT_MAJOR}" || "${CLANG_FORMAT_MAJOR}" -lt 21 ]]; then
+  echo "Error: ${CLANG_FORMAT_BIN} is too old (${CLANG_FORMAT_VERSION_RAW}); >= 21 required." >&2
+  exit 1
+fi
+
+if command -v clang-tidy >/dev/null 2>&1; then
+  CLANG_TIDY_BIN="$(command -v clang-tidy)"
+elif [[ -x "/opt/homebrew/opt/llvm/bin/clang-tidy" ]]; then
+  CLANG_TIDY_BIN="/opt/homebrew/opt/llvm/bin/clang-tidy"
+else
+  echo "Error: 'clang-tidy' not found in PATH or /opt/homebrew/opt/llvm/bin." >&2
+  exit 1
+fi
+
+echo "==> [1/5] Checking C/C++ formatting (${CLANG_FORMAT_BIN})"
+FORMAT_FILES=()
+while IFS= read -r file; do
+  [[ -n "${file}" ]] && FORMAT_FILES+=("${file}")
+done < <(
+  {
+    git ls-files --exclude-standard
+    git ls-files --others --exclude-standard -- src lib
+  } | grep -E '\.(c|cpp|h|hpp)$' \
+    | grep -v -E '^lib/EpdFont/builtinFonts/' \
+    | grep -v -E '^lib/Epub/Epub/hyphenation/generated/' \
+    | grep -v -E '^lib/uzlib/' \
+    | grep -v -E '^lib/miniz/third_party/' \
+    | sort -u || true
+)
+
+if [[ "${#FORMAT_FILES[@]}" -gt 0 ]]; then
+  if ! "${CLANG_FORMAT_BIN}" -style=file --dry-run --Werror "${FORMAT_FILES[@]}"; then
+    echo "" >&2
+    echo "Formatting check failed. Run ./bin/clang-format-fix to fix formatting issues." >&2
+    exit 1
+  fi
+fi
+
+echo "==> [2/5] Running cppcheck on x4pro (${PIO_BIN})"
+"${PIO_BIN}" check -e x4pro --fail-on-defect low --fail-on-defect medium --fail-on-defect high
+
+echo "==> [3/5] Generating simulator compile_commands.json & running clang-tidy"
+"${PIO_BIN}" run -e simulator_x4_pro -t compiledb
+
+TIDY_FILES=()
+if [[ "${RUN_ALL_TIDY}" -eq 1 ]]; then
+  while IFS= read -r file; do
+    [[ -n "${file}" ]] && TIDY_FILES+=("${file}")
+  done < <(
+    python3 -c '
+import json
+with open("compile_commands.json", encoding="utf-8") as f:
+    entries = json.load(f)
+seen = set()
+for entry in entries:
+    path = entry.get("file", "")
+    if path.startswith("src/") and path.endswith((".cpp", ".cc", ".cxx", ".c")) and path not in seen:
+        seen.add(path)
+        print(path)
+'
+  )
+else
+  while IFS= read -r file; do
+    [[ -n "${file}" ]] && TIDY_FILES+=("${file}")
+  done < <(
+    {
+      git diff --name-only --diff-filter=ACMRTUXB HEAD -- src 2>/dev/null || true
+      git ls-files --others --exclude-standard -- src
+    } | grep -E '\.(cpp|cc|cxx|c)$' | sort -u | python3 -c '
+import json, sys
+with open("compile_commands.json", encoding="utf-8") as f:
+    compiled = {e.get("file", "") for e in json.load(f)}
+for line in sys.stdin:
+    path = line.strip()
+    if path in compiled:
+        print(path)
+' || true
+  )
+fi
+
+if [[ "${#TIDY_FILES[@]}" -eq 0 ]]; then
+  echo "No modified src/ C++ files in simulator compile_commands.json; skipping clang-tidy (pass --all for full check)."
+else
+  echo "Running clang-tidy on ${#TIDY_FILES[@]} file(s)..."
+  "${CLANG_TIDY_BIN}" --warnings-as-errors='*' -p "${REPO_ROOT}" "${TIDY_FILES[@]}"
+fi
+
+echo "==> [4/5] Building X4 Pro firmware (x4pro)"
+"${PIO_BIN}" run -e x4pro
+
+echo "==> [5/5] Building macOS X4 Pro simulator (simulator_x4_pro)"
+"${PIO_BIN}" run -e simulator_x4_pro
+
+echo "All checks and builds passed!"
