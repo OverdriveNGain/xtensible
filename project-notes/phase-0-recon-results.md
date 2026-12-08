@@ -130,14 +130,24 @@ Inspected `src/activities/util/BmpViewerActivity.cpp`, `lib/GfxRenderer/Bitmap.h
   - **Smaller than `480×800`**: not upscaled; centered with white borders in `BmpViewerActivity` (`:210-214`) and `SleepActivity` (`SleepActivity.cpp:179-182`).
   - **Larger than `480×800`** (up to `2048×3072`, including an `800×480` landscape BMP): **NOT auto-rotated**. Scaled down to fit using nearest-neighbor floor sampling (`std::floor(coord * scale)`, `GfxRenderer.cpp:1679-1686,1711,1720`) and letterboxed/pillarboxed (`BmpViewerActivity.cpp:197-209`). On 1-bit images, nearest-neighbor downscaling drops thin 1 px lines or smears black pixels.
   - **`> 2048` wide or `> 3072` tall (or `<= 0`)**: rejected by `parseHeaders()` (`Bitmap.cpp:126-133`), showing `STR_INVALID_BMP_FILE` in `BmpViewerActivity` (`:278-285`).
-- **Live server validation (`unverified`)**:
-  - `curl -s --connect-timeout 5 http://192.168.68.109:8792/api/v1/board/test.bmp` timed out (exit 28) from this build host, so the live server's BMP header has not yet been inspected.
-  - *Physical/network test*: From a host on the `192.168.68.x` LAN with the token, run:
-    ```bash
-    curl -f -H "X-Board-Token: <token>" http://192.168.68.109:8792/api/v1/board/test.bmp -o test.bmp
-    python3 -c 'import struct; d=open("test.bmp","rb").read(62); print(d[:2], struct.unpack("<IIIIIIHHIIIII", d[2:54]), list(d[54:62]))'
-    ```
-    Confirm `bfType=b'BM'`, `biWidth=480`, `biHeight=±800`, `biBitCount=1`, `biCompression=0`, `bfOffBits>=62`, valid 8-byte palette, and file size `62 + 48000 = 48062` (if 40-byte DIB), then open `test.bmp` via `BmpViewerActivity` on the X4 Pro.
+- **Live server validation**:
+  - Corrected URLs:
+    - LAN: `http://192.168.68.101:8792`
+    - Canonical public (Tailscale Funnel, includes `/board` path prefix): `https://amon-server.taildf5270.ts.net/board` (full test endpoint: `https://amon-server.taildf5270.ts.net/board/api/v1/board/test.bmp`).
+  - Unauthenticated probes verified from this host:
+    - `http://192.168.68.101:8792/api/v1/board/test.bmp` → `HTTP/1.1 401 Unauthorized`, `Server: PudgyBoard/0.1 Python/3.14.4`, `Content-Length: 0`.
+    - `https://amon-server.taildf5270.ts.net/board/api/v1/board/test.bmp` (`curl --http1.1`) → `HTTP/1.1 401 Unauthorized`, `Server: PudgyBoard/0.1 Python/3.14.4`, `Content-Length: 0`, zero redirects, `/board` prefix stripped cleanly by the proxy.
+  - Server-side verified contract (reported by human; auth token not held by agent): authenticated `test.bmp` returns `200`, `480×800`, `1 bpp`, `Content-Length: 48062` (exact match for 14-byte BMP file header + 40-byte `BITMAPINFOHEADER` + 8-byte 2-entry `RGBQUAD` palette + `60 × 800 = 48,000` pixel bytes); `/api/v1/board/meta` returns pages `1..4` (`Daily digest`, `Expenses`, `Spending`, `Evening wrap`); matching `If-None-Match` returns `304` with empty body.
+  - `SecureHttpClient` compatibility:
+    - `SecureHttpClient::parseUrl()` (`freeink-sdk/libs/network/SecureNet/include/SecureHttpClient.h:470-505`) preserves the `/board` path prefix verbatim when constructing HTTP/1.1 request paths.
+    - `SecureHttpClient::sendRequestOnce()` (`SecureHttpClient.h:320-321,338-342`) explicitly handles `304` as bodyless (`_bodyComplete = true`, RFC 9112 §6.3) and keeps the TLS socket reusable (`_connKeptAlive = true`).
+  - Authenticated BMP byte inspection & on-device render remain **`unverified`** without the token:
+    - *Physical/network test*: With the `X-Board-Token` provided separately, run:
+      ```bash
+      curl -f -H "X-Board-Token: <token>" https://amon-server.taildf5270.ts.net/board/api/v1/board/test.bmp -o test.bmp
+      python3 -c 'import struct; d=open("test.bmp","rb").read(62); print(d[:2], struct.unpack("<IIIIIIHHIIIII", d[2:54]), list(d[54:62]))'
+      ```
+      Confirm `bfType=b'BM'`, `biWidth=480`, `biHeight=±800`, `biBitCount=1`, `biCompression=0`, `bfOffBits>=62`, valid 8-byte palette, and file size `48062`, then open `test.bmp` via `BmpViewerActivity` on the X4 Pro.
 
 ---
 
@@ -316,7 +326,13 @@ For the Phase 1 server contract (`GET /api/v1/board/meta`, `GET /api/v1/board/pa
   - `SecureClient` requests 2 KB TLS records via `HAVE_MAX_FRAGMENT` (`SecureClient.cpp:139-147`), but CDNs/tunnels that ignore MFL send 16 KB TLS records (`kFullRecordCapacity = 16704` bytes, `SecureClient.cpp:41`).
   - Calling `http.setReserveFullRecord(true)` (`SecureHttpClient.h:75`) pairs with `scripts/patch_wolfssl.py` to retain a single ~16.7 KB input buffer per connection instead of reallocating per record. `READ_CHUNK` is 2 KB on the stack (`SecureHttpClient.h:755`).
   - **Reuse one `SecureHttpClient` instance (`setReuse(true)`, default at `SecureHttpClient.h:770`)** across `GET /api/v1/board/meta` and `GET /api/v1/board/page/{n}.bmp` so only **one** TLS handshake and session allocation occurs per wake cycle (note `PluginEvents.cpp` passes `nullptr` as `session` and does not reuse connections).
-- **Time budget & fail-closed constraints**:
-  - Wake cycle budget = Wi-Fi join (up to 10 s/network, plus scan if >1 saved) + blocking DNS (`hostResolves()`, `SecureClient.cpp:304-309`) + blocking TCP `connect()` (`SecureClient.cpp:90`) + TLS handshake (`15 s` default `SecureHttpClient::_timeoutMs` at `SecureHttpClient.h:794`, or `30 s` in `PluginHttp.cpp:30`; up to 2× if TLS 1.3→1.2 fallback triggers) + ~48 KB BMP stream + `HALF_REFRESH` (~1.7 s).
-  - Exact TLS handshake duration, peak internal-heap/PSRAM draw, and total battery energy per wake over the production HTTPS tunnel are **`unverified`** until measured on X4 Pro hardware.
+- **Live Tailscale Funnel TLS Probe (`amon-server.taildf5270.ts.net:443`)**:
+  - Probed directly from this host with `openssl s_client -groups X25519 -maxfraglen 2048` and `curl --http1.1`:
+    - **Protocol & cipher**: Negotiated `TLSv1.3` / `TLS_AES_128_GCM_SHA256` cleanly (no TLS 1.2 fallback required).
+    - **Key exchange**: Server accepts `X25519` directly (`key share` extension `id=51`, `len=36`, no `HelloRetryRequest`), matching `SecureClient::connectWithMethod()` (`SecureClient.cpp:137`, `wolfSSL_UseKeyShare(ssl, WOLFSSL_ECC_X25519)`) and avoiding fast-math bignum heap spikes.
+    - **Certificate chain**: Leaf `CN=amon-server.taildf5270.ts.net` uses **ECDSA P-256 (`prime256v1`)** signed with `ecdsa-with-SHA384` (verified by wolfSSL single-precision ECC `-DWOLFSSL_HAVE_SP_ECC -DWOLFSSL_SP_SMALL`, `platformio.ini:109-110`); chain is Leaf → Let's Encrypt `YE2` → ISRG `Root YE` → `ISRG Root X2` (ECDSA) → `ISRG Root X1` (RSA-4096, within `FP_MAX_BITS=8192` in `scripts/patch_wolfssl.py:15-20` if pinned via `setCACert()`).
+    - **RFC 6066 `max_fragment_length` ignored**: Server did not echo extension `id=1` when `2048` bytes was requested. Incoming HTTPS responses will use standard 16 KB TLS records, so wolfSSL will allocate up to `kFullRecordCapacity = 16704` bytes (`SecureClient.cpp:41`). Phase 1 should call `http.setReserveFullRecord(true)` (`SecureHttpClient.h:75`) and reuse one `SecureHttpClient` across `/meta` and `/page/{n}.bmp`.
+- **Time & RAM budget assessment for Phase 1**:
+  - **Time budget**: Host-side probe over Funnel measured DNS `~15 ms`, TCP connect `~111 ms`, TLS 1.3 handshake `~700–730 ms` (`~0.81–0.84 s` to TLS ready; `~1.03 s` total 401 RTT). With a single reused TLS 1.3 (`X25519` + `AES_128_GCM_SHA256`) session, `GET /meta` + `48,062`-byte BMP (or `304`) fits well inside the 15 s / 30 s wake budget alongside Wi-Fi join (up to 10 s/network), blocking DNS (`hostResolves()`, `SecureClient.cpp:304-309`), and `HALF_REFRESH` (~1.7 s). Exact on-device ESP32-S3 handshake latency and full wake-to-sleep duration remain **`unverified`** until measured on hardware.
+  - **RAM budget**: The `x4pro` build has ~138 KB free DIRAM at link time (`203,798` / `341,760` bytes DIRAM used) plus 8 MB OPI PSRAM with the 48 KB framebuffer in PSRAM (`FREEINK_FB_PSRAM=1`, `BoardConfig.h:417-423`), versus the 380 KB PSRAM-less ESP32-C3 baseline wolfSSL was tuned for. Single-precision ECC + X25519 + one retained ~16.7 KB record buffer + 2 KB stack `READ_CHUNK` (`SecureHttpClient.h:755`) fits comfortably within internal heap; exact on-device `ESP.getFreeHeap()` / `ESP.getMaxAllocHeap()` low-water mark during handshake remains **`unverified`** until measured on X4 Pro hardware.
   - **Fail-closed rendering**: Phase 1 must skip any Wi-Fi popup (`showPopup = false`), stream the BMP to a temporary file on SD, validate `Bitmap::parseHeaders()` (exact `480×800`, 1-bit) before clearing the framebuffer or calling `displayBuffer()`, and on any Wi-Fi/DNS/TLS/HTTP/BMP error leave the framebuffer/panel untouched and enter deep sleep immediately.
