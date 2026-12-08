@@ -81,12 +81,27 @@ void HalPowerManager::setPowerSaving(bool enabled) {
   xSemaphoreGive(modeMutex);
 }
 
+#if defined(FREEINK_DEVICE_X4PRO) && FREEINK_DEVICE_X4PRO
+void HalPowerManager::startDeepSleep(HalGPIO& gpio, const bool wakeOnHeldButton, const uint64_t timerWakeUs) const {
+#else
 void HalPowerManager::startDeepSleep(HalGPIO& gpio, const bool wakeOnHeldButton) const {
+#endif
 #if FREEINK_DEVICE_EEGO_A4 || FREEINK_DEVICE_PICCO
   // The frontlight driver and touch share I2C; turn the light off before touch
   // releases the bus. On Picco this also puts the TMA525C to sleep.
   Frontlight.setOn(false);
   gpio.prepareForDeepSleep();
+#endif
+#if defined(FREEINK_DEVICE_X4PRO) && FREEINK_DEVICE_X4PRO && SOC_PM_SUPPORT_EXT1_WAKEUP
+  if (timerWakeUs > 0) {
+    const esp_err_t err = esp_sleep_enable_timer_wakeup(timerWakeUs);
+    if (err != ESP_OK) {
+      LOG_ERR("PWR", "Failed to arm timer wakeup (%llu us): %d", static_cast<unsigned long long>(timerWakeUs),
+              static_cast<int>(err));
+    }
+  } else {
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+  }
 #endif
 #ifdef ENABLE_SERIAL_LOG
   // Tear down HWCDC so the host sees a clean disconnect and the peripheral

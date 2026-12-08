@@ -1,0 +1,54 @@
+#pragma once
+
+#include <BoardConfig.h>
+
+#if defined(FREEINK_DEVICE_X4PRO) && FREEINK_DEVICE_X4PRO
+#define CROSSPOINT_DASHBOARD_UI_ENABLED 1
+#else
+#define CROSSPOINT_DASHBOARD_UI_ENABLED 0
+#endif
+
+#if CROSSPOINT_DASHBOARD_UI_ENABLED && !defined(SIMULATOR)
+#define CROSSPOINT_DASHBOARD_ENABLED 1
+#else
+#define CROSSPOINT_DASHBOARD_ENABLED 0
+#endif
+
+#if CROSSPOINT_DASHBOARD_ENABLED
+
+#include <HalGPIO.h>
+#include <HalPowerManager.h>
+
+#include <cstdint>
+
+class GfxRenderer;
+
+namespace dashboard {
+
+using WifiJoinFn = bool (*)(unsigned long deadlineMs);
+using PrepareDisplayFn = void (*)();
+
+// Fail-closed SD mount failure handler on a timer wake: logs and re-arms the
+// timer without touching the panel when a prior dashboard cycle armed the timer.
+void handleStorageFailureOnTimerWake(HalGPIO& gpio);
+
+// Initializes dashboard RTC tracking and loads /.crosspoint/dashboard.json.
+// Clears stale wake-in-progress state when a prior timer wake crashed or hung.
+void onBootWithStorage(HalGPIO::WakeupReason wakeupReason, bool rebootedFromPanic);
+
+// Executes the headless timer-wake sync cycle, paints show_page + indicator
+// directly on success, and always returns to deep sleep when enabled (unless
+// crash recovery falls through to normal boot).
+void runTimerWake(HalGPIO& gpio, GfxRenderer& renderer, PrepareDisplayFn prepareDisplay, WifiJoinFn joinWifi);
+
+// Returns the timer wakeup interval in microseconds for a normal enterDeepSleep()
+// (0 when dashboard mode is disabled), and snapshots battery telemetry for drop tracking.
+uint64_t prepareForNormalDeepSleep(const HalPowerManager& pm);
+
+// Returns the pending timer wakeup interval in microseconds (0 when disabled)
+// for rejected power-button wakes that immediately return to deep sleep.
+uint64_t pendingTimerWakeUs();
+
+}  // namespace dashboard
+
+#endif  // CROSSPOINT_DASHBOARD_ENABLED

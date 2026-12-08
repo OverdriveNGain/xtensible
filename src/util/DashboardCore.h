@@ -1,0 +1,311 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <string_view>
+
+namespace dashboard {
+
+inline constexpr uint32_t DEFAULT_INTERVAL_SECONDS = 3u * 3600u;
+inline constexpr uint32_t MIN_INTERVAL_SECONDS = 900u;
+inline constexpr uint32_t MAX_INTERVAL_SECONDS = 24u * 3600u;
+inline constexpr uint8_t DEFAULT_MIN_BATTERY_PERCENT = 20u;
+inline constexpr uint8_t MIN_BATTERY_FLOOR_PERCENT = 20u;
+inline constexpr uint8_t MAX_BATTERY_FLOOR_PERCENT = 50u;
+inline constexpr uint8_t MAX_PAGES = 16u;
+inline constexpr int INDICATOR_BAR_HEIGHT = 24;
+
+inline constexpr size_t MAX_BMP_BYTES = 128u * 1024u;
+inline constexpr int EXPECTED_BMP_WIDTH = 480;
+inline constexpr int EXPECTED_BMP_HEIGHT = 800;
+inline constexpr int EXPECTED_BMP_STRIDE = 60;
+inline constexpr size_t EXPECTED_BMP_PIXEL_BYTES =
+    static_cast<size_t>(EXPECTED_BMP_STRIDE) * static_cast<size_t>(EXPECTED_BMP_HEIGHT);
+inline constexpr size_t MIN_BMP_HEADER_BYTES = 54u;
+
+inline constexpr size_t MAX_URL_LEN = 256u;
+inline constexpr size_t MAX_TOKEN_LEN = 256u;
+inline constexpr size_t MAX_ETAG_LEN = 128u;
+
+struct Config {
+  bool enabled = false;
+  std::string baseUrl;
+  std::string token;
+  uint32_t intervalSeconds = DEFAULT_INTERVAL_SECONDS;
+  uint8_t minBatteryPercent = DEFAULT_MIN_BATTERY_PERCENT;
+};
+
+struct BoardState {
+  uint8_t pageCount = 0;
+  uint8_t showPage = 1;
+  uint8_t lastDisplayedPage = 1;
+  uint32_t nextWakeSeconds = 0;
+  std::string nextPageAt;
+  uint64_t lastSyncEpoch = 0;
+  std::string lastSyncTime;
+  std::array<std::string, MAX_PAGES> etags;
+  std::array<std::string, MAX_PAGES> titles;
+};
+
+inline uint32_t clampIntervalSeconds(const uint64_t rawSeconds) {
+  if (rawSeconds == 0) return DEFAULT_INTERVAL_SECONDS;
+  if (rawSeconds < MIN_INTERVAL_SECONDS) return MIN_INTERVAL_SECONDS;
+  if (rawSeconds > MAX_INTERVAL_SECONDS) return MAX_INTERVAL_SECONDS;
+  return static_cast<uint32_t>(rawSeconds);
+}
+
+inline uint64_t intervalSecondsToUs(const uint32_t seconds) {
+  return static_cast<uint64_t>(clampIntervalSeconds(seconds)) * 1000000ULL;
+}
+
+inline uint8_t clampMinBatteryPercent(const int rawPercent) {
+  if (rawPercent < MIN_BATTERY_FLOOR_PERCENT) return MIN_BATTERY_FLOOR_PERCENT;
+  if (rawPercent > MAX_BATTERY_FLOOR_PERCENT) return MAX_BATTERY_FLOOR_PERCENT;
+  return static_cast<uint8_t>(rawPercent);
+}
+
+inline uint8_t clampPage(const int page, const uint8_t pageCount) {
+  if (pageCount == 0u) return 0u;
+  if (page < 1) return 1u;
+  if (page > static_cast<int>(pageCount)) return pageCount;
+  return static_cast<uint8_t>(page);
+}
+
+inline uint8_t nextPage(const uint8_t currentPage, const uint8_t pageCount) {
+  if (pageCount == 0u) return 0u;
+  if (currentPage < 1u || currentPage >= pageCount) return 1u;
+  return static_cast<uint8_t>(currentPage + 1u);
+}
+
+inline uint8_t prevPage(const uint8_t currentPage, const uint8_t pageCount) {
+  if (pageCount == 0u) return 0u;
+  if (currentPage <= 1u || currentPage > pageCount) return pageCount;
+  return static_cast<uint8_t>(currentPage - 1u);
+}
+
+inline bool isValidBaseUrl(const std::string_view url) {
+  if (url.empty() || url.size() > MAX_URL_LEN) return false;
+  size_t schemeLen = 0;
+  if (url.compare(0, 7, "http://") == 0) {
+    schemeLen = 7;
+  } else if (url.compare(0, 8, "https://") == 0) {
+    schemeLen = 8;
+  } else {
+    return false;
+  }
+
+  if (std::any_of(url.begin(), url.end(), [](const char c) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        return uc <= 0x20u || uc >= 0x7Fu;
+      })) {
+    return false;
+  }
+
+  const size_t hostEnd = url.find_first_of("/?#", schemeLen);
+  const size_t actualHostEnd = (hostEnd == std::string_view::npos) ? url.size() : hostEnd;
+  if (actualHostEnd <= schemeLen) return false;
+  if (url[schemeLen] == ':') return false;
+  return true;
+}
+
+inline std::string appendBoardPath(std::string_view baseUrl, const std::string_view suffix) {
+  if (!isValidBaseUrl(baseUrl)) return {};
+  while (!baseUrl.empty() && baseUrl.back() == '/') {
+    baseUrl.remove_suffix(1);
+  }
+  std::string out;
+  out.reserve(baseUrl.size() + suffix.size());
+  out.append(baseUrl);
+  out.append(suffix);
+  return out;
+}
+
+inline std::string buildTestBmpUrl(const std::string_view baseUrl) {
+  return appendBoardPath(baseUrl, "/api/v1/board/test.bmp");
+}
+
+inline std::string buildMetaUrl(const std::string_view baseUrl) {
+  return appendBoardPath(baseUrl, "/api/v1/board/meta");
+}
+
+inline std::string buildPageBmpUrl(const std::string_view baseUrl, const uint8_t pageNum) {
+  if (pageNum == 0u || pageNum > MAX_PAGES) return {};
+  char suffix[32];
+  std::snprintf(suffix, sizeof(suffix), "/api/v1/board/page/%u.bmp", static_cast<unsigned>(pageNum));
+  return appendBoardPath(baseUrl, suffix);
+}
+
+inline bool buildPageFilePath(const uint8_t pageNum, char* buf, const size_t bufSize) {
+  if (!buf || bufSize == 0u || pageNum == 0u || pageNum > MAX_PAGES) return false;
+  const int written = std::snprintf(buf, bufSize, "/board/page-%u.bmp", static_cast<unsigned>(pageNum));
+  return written > 0 && static_cast<size_t>(written) < bufSize;
+}
+
+inline bool buildPageTempFilePath(const uint8_t pageNum, char* buf, const size_t bufSize) {
+  if (!buf || bufSize == 0u || pageNum == 0u || pageNum > MAX_PAGES) return false;
+  const int written = std::snprintf(buf, bufSize, "/board/page-%u.bmp.part", static_cast<unsigned>(pageNum));
+  return written > 0 && static_cast<size_t>(written) < bufSize;
+}
+
+inline std::string sanitizeHeaderValue(std::string_view raw, const size_t maxLen) {
+  const auto isTrim = [](const char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+  while (!raw.empty() && isTrim(raw.front())) {
+    raw.remove_prefix(1);
+  }
+  while (!raw.empty() && isTrim(raw.back())) {
+    raw.remove_suffix(1);
+  }
+  if (raw.empty() || raw.size() > maxLen) return {};
+  if (std::any_of(raw.begin(), raw.end(), [](const char c) { return c == '\r' || c == '\n' || c == '\0'; })) {
+    return {};
+  }
+  return std::string(raw);
+}
+
+enum class BmpValidationError : uint8_t {
+  Ok = 0,
+  TooSmall,
+  TooLarge,
+  BadSignature,
+  BadDibSize,
+  BadDimensions,
+  BadPlanes,
+  BadBpp,
+  BadCompression,
+  BadPalette,
+  BadPixelOffset,
+  TruncatedPixels,
+};
+
+inline uint16_t readLe16(const uint8_t* p) { return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8); }
+
+inline uint32_t readLe32(const uint8_t* p) {
+  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) |
+         (static_cast<uint32_t>(p[3]) << 24);
+}
+
+inline BmpValidationError validate1BitPortraitBmpHeader(const uint8_t* header, const size_t headerLen,
+                                                        const size_t fileSize) {
+  if (!header || headerLen < MIN_BMP_HEADER_BYTES || fileSize < 62u) {
+    return BmpValidationError::TooSmall;
+  }
+  if (fileSize > MAX_BMP_BYTES) {
+    return BmpValidationError::TooLarge;
+  }
+
+  const uint16_t bfType = readLe16(header + 0);
+  if (bfType != 0x4D42u) {
+    return BmpValidationError::BadSignature;
+  }
+
+  const uint32_t bfOffBits = readLe32(header + 10);
+  const uint32_t biSize = readLe32(header + 14);
+  if (biSize < 40u) {
+    return BmpValidationError::BadDibSize;
+  }
+
+  const int32_t biWidth = static_cast<int32_t>(readLe32(header + 18));
+  const int32_t biHeight = static_cast<int32_t>(readLe32(header + 22));
+  if (biWidth != EXPECTED_BMP_WIDTH || (biHeight != EXPECTED_BMP_HEIGHT && biHeight != -EXPECTED_BMP_HEIGHT)) {
+    return BmpValidationError::BadDimensions;
+  }
+
+  const uint16_t biPlanes = readLe16(header + 26);
+  if (biPlanes != 1u) {
+    return BmpValidationError::BadPlanes;
+  }
+
+  const uint16_t biBitCount = readLe16(header + 28);
+  if (biBitCount != 1u) {
+    return BmpValidationError::BadBpp;
+  }
+
+  const uint32_t biCompression = readLe32(header + 30);
+  if (biCompression != 0u) {
+    return BmpValidationError::BadCompression;
+  }
+
+  const uint32_t biClrUsed = readLe32(header + 46);
+  const uint32_t colorsUsed = (biClrUsed == 0u) ? 2u : biClrUsed;
+  if (colorsUsed > 256u) {
+    return BmpValidationError::BadPalette;
+  }
+
+  const uint64_t minOffBits = 14ULL + static_cast<uint64_t>(biSize) + static_cast<uint64_t>(colorsUsed) * 4ULL;
+  if (static_cast<uint64_t>(bfOffBits) < minOffBits) {
+    return BmpValidationError::BadPixelOffset;
+  }
+
+  if (static_cast<uint64_t>(bfOffBits) + EXPECTED_BMP_PIXEL_BYTES > static_cast<uint64_t>(fileSize)) {
+    return BmpValidationError::TruncatedPixels;
+  }
+
+  return BmpValidationError::Ok;
+}
+
+struct WakeLogEntry {
+  const char* timestamp = "-";
+  const char* wakeCause = "timer";
+  bool batteryValid = false;
+  uint16_t batteryPercent = 0;
+  bool hasBatteryDrop = false;
+  int batteryDropPercent = 0;
+  const char* wifiResult = "skip";
+  unsigned long wifiMs = 0;
+  int httpStatus = 0;
+  size_t bytesReceived = 0;
+  uint8_t paintedPage = 0;
+  uint32_t sleepSeconds = 0;
+  const char* panelAction = "skipped";
+  unsigned long totalMs = 0;
+};
+
+inline size_t formatWakeLogLine(char* buf, const size_t bufSize, const WakeLogEntry& entry) {
+  if (!buf || bufSize == 0) return 0;
+
+  char batBuf[12];
+  if (entry.batteryValid) {
+    std::snprintf(batBuf, sizeof(batBuf), "%u%%", static_cast<unsigned>(entry.batteryPercent));
+  } else {
+    std::snprintf(batBuf, sizeof(batBuf), "na");
+  }
+
+  char dropBuf[12];
+  if (entry.hasBatteryDrop) {
+    std::snprintf(dropBuf, sizeof(dropBuf), "%d%%", entry.batteryDropPercent);
+  } else {
+    std::snprintf(dropBuf, sizeof(dropBuf), "na");
+  }
+
+  char pageBuf[8];
+  if (entry.paintedPage > 0u) {
+    std::snprintf(pageBuf, sizeof(pageBuf), "%u", static_cast<unsigned>(entry.paintedPage));
+  } else {
+    std::snprintf(pageBuf, sizeof(pageBuf), "na");
+  }
+
+  const unsigned long tenthsTotal = (entry.totalMs + 50UL) / 100UL;
+  const unsigned long awakeSec = tenthsTotal / 10UL;
+  const unsigned long awakeTenths = tenthsTotal % 10UL;
+
+  const int written =
+      std::snprintf(buf, bufSize,
+                    "%s wake=%s bat=%s bat_drop=%s wifi=%s(%lums) http=%d bytes=%zu page=%s sleep_s=%lu panel=%s "
+                    "total_ms=%lu awake_s=%lu.%lu",
+                    entry.timestamp ? entry.timestamp : "-", entry.wakeCause ? entry.wakeCause : "timer", batBuf,
+                    dropBuf, entry.wifiResult ? entry.wifiResult : "skip", entry.wifiMs, entry.httpStatus,
+                    entry.bytesReceived, pageBuf, static_cast<unsigned long>(entry.sleepSeconds),
+                    entry.panelAction ? entry.panelAction : "skipped", entry.totalMs, awakeSec, awakeTenths);
+  if (written < 0) {
+    buf[0] = '\0';
+    return 0;
+  }
+  const size_t uWritten = static_cast<size_t>(written);
+  return uWritten < bufSize ? uWritten : (bufSize - 1u);
+}
+
+}  // namespace dashboard

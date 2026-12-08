@@ -1,0 +1,865 @@
+#include "DashboardMode.h"
+
+#if CROSSPOINT_DASHBOARD_ENABLED
+
+#include <Arduino.h>
+#include <ArduinoJson.h>
+#include <HalClock.h>
+#include <HalDisplay.h>
+#include <HalStorage.h>
+#include <HalTiltSensor.h>
+#include <Logging.h>
+#include <Memory.h>
+#include <SecureHttpClient.h>
+#include <WiFi.h>
+#include <esp_sleep.h>
+#include <esp_system.h>
+#include <esp_timer.h>
+
+#include <array>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <string>
+
+#include "DashboardCore.h"
+#include "DashboardStore.h"
+#include "activities/dashboard/DashboardActivity.h"
+#include "network/WifiPowerSaveGuard.h"
+#include "util/TaskWatchdog.h"
+
+namespace dashboard {
+namespace {
+
+constexpr char CACHE_DIR[] = "/.crosspoint/dashboard";
+constexpr char WAKE_LOG_PATH[] = "/.crosspoint/dashboard/wake.log";
+constexpr char WAKE_LOG_PREV_PATH[] = "/.crosspoint/dashboard/wake.log.prev";
+
+constexpr size_t MAX_META_BODY_BYTES = 16u * 1024u;
+constexpr size_t MAX_WAKE_LOG_BYTES = 256u * 1024u;
+constexpr unsigned long SYNC_NETWORK_BUDGET_MS = 25000UL;
+constexpr uint64_t HANG_WATCHDOG_US = 45ULL * 1000000ULL;
+
+constexpr uint32_t DASHBOARD_RTC_MAGIC = 0x44415334u;  // 'DAS4'
+
+struct DashboardRtcState {
+  uint32_t magic;
+  uint8_t armed;
+  uint8_t wakeInProgress;
+  int16_t lastBatteryPercent;
+  uint32_t lastIntervalSeconds;
+};
+
+RTC_NOINIT_ATTR DashboardRtcState rtcState;
+
+void initRtcStateIfInvalid() {
+  if (rtcState.magic != DASHBOARD_RTC_MAGIC) {
+    rtcState.magic = DASHBOARD_RTC_MAGIC;
+    rtcState.armed = 0;
+    rtcState.wakeInProgress = 0;
+    rtcState.lastBatteryPercent = -1;
+    rtcState.lastIntervalSeconds = DEFAULT_INTERVAL_SECONDS;
+  } else {
+    rtcState.lastIntervalSeconds = clampIntervalSeconds(rtcState.lastIntervalSeconds);
+  }
+}
+
+uint32_t resolveSleepSeconds(const Config& cfg, const BoardState* state = nullptr) {
+  if (state && state->nextWakeSeconds > 0u) {
+    return clampIntervalSeconds(state->nextWakeSeconds);
+  }
+  auto loaded = makeUniqueNoThrow<BoardState>();
+  if (loaded && loadBoardState(*loaded) && loaded->nextWakeSeconds > 0u) {
+    return clampIntervalSeconds(loaded->nextWakeSeconds);
+  }
+  return clampIntervalSeconds(cfg.intervalSeconds);
+}
+
+uint64_t utcTmToEpoch(const struct tm& tmUtc) {
+  int y = tmUtc.tm_year + 1900;
+  const int m = tmUtc.tm_mon + 1;
+  if (y < 1970) return 0;
+  y -= (m <= 2) ? 1 : 0;
+  const int era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = static_cast<unsigned>(y - era * 400);
+  const unsigned doy =
+      (153u * static_cast<unsigned>(m + (m > 2 ? -3 : 9)) + 2u) / 5u + static_cast<unsigned>(tmUtc.tm_mday) - 1u;
+  const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+  const long days = static_cast<long>(era) * 146097L + static_cast<long>(doe) - 719468L;
+  if (days < 0) return 0;
+  return static_cast<uint64_t>(days) * 86400ULL + static_cast<uint64_t>(tmUtc.tm_hour) * 3600ULL +
+         static_cast<uint64_t>(tmUtc.tm_min) * 60ULL + static_cast<uint64_t>(tmUtc.tm_sec);
+}
+
+void formatUtcTimestamp(char* buf, const size_t bufSize, uint64_t* outEpoch = nullptr) {
+  if (outEpoch) *outEpoch = 0;
+  struct tm tmUtc{};
+  if (!halClock.isAvailable() || !halClock.localTime(tmUtc)) {
+    std::snprintf(buf, bufSize, "-");
+    if (outEpoch) {
+      const time_t now = std::time(nullptr);
+      if (now > 1700000000) {
+        *outEpoch = static_cast<uint64_t>(now);
+      }
+    }
+    return;
+  }
+  std::snprintf(buf, bufSize, "%04d-%02d-%02dT%02d:%02d:%02dZ", tmUtc.tm_year + 1900, tmUtc.tm_mon + 1, tmUtc.tm_mday,
+                tmUtc.tm_hour, tmUtc.tm_min, tmUtc.tm_sec);
+  if (outEpoch) {
+    const uint64_t rtcEpoch = utcTmToEpoch(tmUtc);
+    if (rtcEpoch > 1700000000ULL) {
+      *outEpoch = rtcEpoch;
+    } else {
+      const time_t now = std::time(nullptr);
+      if (now > 1700000000) {
+        *outEpoch = static_cast<uint64_t>(now);
+      }
+    }
+  }
+}
+
+void appendWakeLogToSd(const char* line) {
+  if (!Storage.ensureDirectoryExists(CONFIG_DIR) || !Storage.ensureDirectoryExists(CACHE_DIR)) {
+    return;
+  }
+
+  if (Storage.exists(WAKE_LOG_PATH)) {
+    HalFile check;
+    if (Storage.openFileForRead("DASH", WAKE_LOG_PATH, check)) {
+      const size_t sz = check.fileSize();
+      check.close();
+      if (sz >= MAX_WAKE_LOG_BYTES) {
+        if (Storage.exists(WAKE_LOG_PREV_PATH)) {
+          Storage.remove(WAKE_LOG_PREV_PATH);
+        }
+        Storage.rename(WAKE_LOG_PATH, WAKE_LOG_PREV_PATH);
+      }
+    }
+  }
+
+  HalFile f = Storage.open(WAKE_LOG_PATH, O_WRONLY | O_CREAT | O_APPEND);
+  if (!f) {
+    LOG_ERR("DASH", "Failed to open %s for append", WAKE_LOG_PATH);
+    return;
+  }
+  const size_t len = std::strlen(line);
+  if (len > 0) {
+    f.write(reinterpret_cast<const uint8_t*>(line), len);
+  }
+  f.write(static_cast<uint8_t>('\n'));
+  f.close();
+}
+
+void logCycleResult(const WakeLogEntry& entry, const bool writeToSd) {
+  char line[256];
+  formatWakeLogLine(line, sizeof(line), entry);
+  LOG_INF("DASH", "%s", line);
+  if (writeToSd) {
+    appendWakeLogToSd(line);
+  }
+}
+
+bool validateBmpFileAtPath(const char* path, const char*& failReason) {
+  HalFile f;
+  if (!Storage.openFileForRead("DASH", path, f)) {
+    failReason = "skipped(sd)";
+    return false;
+  }
+  const size_t fileSize = f.fileSize();
+  uint8_t header[MIN_BMP_HEADER_BYTES] = {};
+  const int readBytes = f.read(header, sizeof(header));
+  f.close();
+
+  if (readBytes < static_cast<int>(sizeof(header))) {
+    failReason = "skipped(bad_bmp)";
+    return false;
+  }
+
+  const BmpValidationError err = validate1BitPortraitBmpHeader(header, static_cast<size_t>(readBytes), fileSize);
+  if (err != BmpValidationError::Ok) {
+    LOG_ERR("DASH", "BMP validation failed at %s (err=%u, size=%zu)", path, static_cast<unsigned>(err), fileSize);
+    failReason = "skipped(bad_bmp)";
+    return false;
+  }
+  return true;
+}
+
+void hangWatchdogCallback(void*) { esp_restart(); }
+
+class ScopedHangWatchdog {
+ public:
+  ScopedHangWatchdog() {
+    esp_timer_create_args_t args{};
+    args.callback = hangWatchdogCallback;
+    args.name = "dash_wdt";
+    if (esp_timer_create(&args, &handle_) == ESP_OK && handle_ != nullptr) {
+      if (esp_timer_start_once(handle_, HANG_WATCHDOG_US) != ESP_OK) {
+        esp_timer_delete(handle_);
+        handle_ = nullptr;
+      }
+    } else {
+      handle_ = nullptr;
+      LOG_ERR("DASH", "Failed to create hang watchdog timer");
+    }
+  }
+
+  ~ScopedHangWatchdog() { stop(); }
+
+  void stop() {
+    if (handle_ != nullptr) {
+      esp_timer_stop(handle_);
+      esp_timer_delete(handle_);
+      handle_ = nullptr;
+    }
+  }
+
+  ScopedHangWatchdog(const ScopedHangWatchdog&) = delete;
+  ScopedHangWatchdog& operator=(const ScopedHangWatchdog&) = delete;
+
+ private:
+  esp_timer_handle_t handle_ = nullptr;
+};
+
+struct ScopedWifiTeardown {
+  ScopedWifiTeardown() = default;
+  ~ScopedWifiTeardown() {
+    if (WiFi.getMode() != WIFI_MODE_NULL) {
+      WiFi.disconnect(true);
+      WiFi.mode(WIFI_OFF);
+    }
+  }
+  ScopedWifiTeardown(const ScopedWifiTeardown&) = delete;
+  ScopedWifiTeardown& operator=(const ScopedWifiTeardown&) = delete;
+};
+
+struct MetaInfo {
+  uint8_t pageCount = 0;
+  uint8_t showPage = 1;
+  uint32_t nextWakeSeconds = 0;
+  std::string nextPageAt;
+  std::array<std::string, MAX_PAGES> inlineEtags;
+  std::array<std::string, MAX_PAGES> titles;
+};
+
+bool parseMetaPayload(const std::string& body, MetaInfo& out) {
+  out = MetaInfo{};
+  JsonDocument doc;
+  const DeserializationError err = deserializeJson(doc, body);
+  if (err) {
+    LOG_ERR("DASH", "Failed to parse board meta JSON: %s", err.c_str());
+    return false;
+  }
+
+  const JsonArrayConst pages = doc["pages"].as<JsonArrayConst>();
+  if (!pages.isNull()) {
+    size_t idx = 0;
+    for (const JsonVariantConst entry : pages) {
+      if (idx >= MAX_PAGES) break;
+      if (entry.is<JsonObjectConst>()) {
+        const JsonObjectConst obj = entry.as<JsonObjectConst>();
+        const char* rawEtag = obj["etag"].is<const char*>() ? obj["etag"].as<const char*>() : "";
+        if (rawEtag && rawEtag[0] != '\0') {
+          out.inlineEtags[idx] = sanitizeHeaderValue(rawEtag, MAX_ETAG_LEN);
+        }
+        const char* rawTitle = obj["title"].is<const char*>() ? obj["title"].as<const char*>() : "";
+        if (rawTitle && rawTitle[0] != '\0') {
+          out.titles[idx] = sanitizeHeaderValue(rawTitle, 64u);
+        }
+      }
+      ++idx;
+    }
+    out.pageCount = static_cast<uint8_t>(idx);
+  } else {
+    int count = 0;
+    if (doc["page_count"].is<int>()) {
+      count = doc["page_count"].as<int>();
+    } else if (doc["pageCount"].is<int>()) {
+      count = doc["pageCount"].as<int>();
+    }
+    if (count > 0) {
+      out.pageCount = (count > static_cast<int>(MAX_PAGES)) ? MAX_PAGES : static_cast<uint8_t>(count);
+    }
+  }
+
+  if (out.pageCount == 0u) {
+    return false;
+  }
+
+  int rawShow = 1;
+  if (doc["show_page"].is<int>()) {
+    rawShow = doc["show_page"].as<int>();
+  } else if (doc["showPage"].is<int>()) {
+    rawShow = doc["showPage"].as<int>();
+  }
+  out.showPage = clampPage(rawShow, out.pageCount);
+
+  if (doc["next_wake_seconds"].is<uint64_t>()) {
+    const uint64_t rawWake = doc["next_wake_seconds"].as<uint64_t>();
+    if (rawWake > 0) {
+      out.nextWakeSeconds = clampIntervalSeconds(rawWake);
+    }
+  }
+
+  const char* rawNextPageAt = doc["next_page_at"].is<const char*>() ? doc["next_page_at"].as<const char*>() : "";
+  if (rawNextPageAt && rawNextPageAt[0] != '\0') {
+    out.nextPageAt = sanitizeHeaderValue(rawNextPageAt, 64u);
+  }
+
+  return true;
+}
+
+template <typename AbortFn>
+bool downloadSinglePage(freeink::SecureHttpClient& http, const Config& cfg, const uint8_t pageNum,
+                        const std::string& prevEtag, const unsigned long netDeadlineMs, const AbortFn& shouldAbort,
+                        std::string& outEtag, size_t& totalBytesReceived, int& lastHttpStatus, const char*& failReason,
+                        char* reasonBuf, const size_t reasonBufSize) {
+  const std::string pageUrl = buildPageBmpUrl(cfg.baseUrl, pageNum);
+  if (pageUrl.empty()) {
+    failReason = "skipped(cfg)";
+    return false;
+  }
+
+  char destPath[48];
+  char partPath[48];
+  if (!buildPageFilePath(pageNum, destPath, sizeof(destPath)) ||
+      !buildPageTempFilePath(pageNum, partPath, sizeof(partPath))) {
+    failReason = "skipped(cfg)";
+    return false;
+  }
+
+  const long remaining = static_cast<long>(netDeadlineMs - millis());
+  if (remaining <= 0) {
+    failReason = "skipped(timeout)";
+    return false;
+  }
+
+  http.setTimeout(static_cast<uint32_t>(remaining));
+  if (!http.begin(pageUrl)) {
+    failReason = "skipped(cfg)";
+    return false;
+  }
+  if (!http.connect(shouldAbort)) {
+    lastHttpStatus = -1;
+    failReason = (http.aborted() || shouldAbort()) ? "skipped(timeout)" : "skipped(net)";
+    return false;
+  }
+
+  if (!cfg.token.empty()) {
+    http.addHeader("X-Board-Token", cfg.token);
+  }
+  if (!prevEtag.empty() && hasValidCachedPage(pageNum)) {
+    http.addHeader("If-None-Match", prevEtag);
+  }
+
+  if (Storage.exists(partPath)) {
+    Storage.remove(partPath);
+  }
+
+  HalFile partFile;
+  bool partOpened = false;
+  bool writeErr = false;
+  bool sizeOverflow = false;
+  size_t pageBytes = 0;
+
+  const int status = http.GET(
+      [&](const uint8_t* data, const size_t len) {
+        if (http.getStatus() != 200) {
+          return false;
+        }
+        if (len > MAX_BMP_BYTES || pageBytes > MAX_BMP_BYTES - len) {
+          sizeOverflow = true;
+          return false;
+        }
+        if (!partOpened) {
+          if (!Storage.openFileForWrite("DASH", partPath, partFile)) {
+            writeErr = true;
+            return false;
+          }
+          partOpened = true;
+        }
+        if (len > 0 && partFile.write(data, len) != len) {
+          writeErr = true;
+          return false;
+        }
+        pageBytes += len;
+        return true;
+      },
+      shouldAbort);
+
+  if (partOpened && !partFile.close()) {
+    writeErr = true;
+  }
+
+  lastHttpStatus = status;
+  totalBytesReceived += pageBytes;
+
+  if (status == 304) {
+    if (Storage.exists(partPath)) Storage.remove(partPath);
+    outEtag = prevEtag;
+    return hasValidCachedPage(pageNum);
+  }
+
+  const bool complete = http.responseComplete();
+  const bool cbAborted = http.callbackAborted();
+  const bool aborted = http.aborted();
+  const bool hasKnownLength = http.hasContentLength() && http.getHeader("transfer-encoding").empty();
+  const size_t expectedLength = http.getContentLength();
+
+  if (status == 401) {
+    if (Storage.exists(partPath)) Storage.remove(partPath);
+    failReason = "skipped(401)";
+    return false;
+  }
+  if (status < 0) {
+    if (Storage.exists(partPath)) Storage.remove(partPath);
+    failReason = aborted ? "skipped(timeout)" : "skipped(net)";
+    return false;
+  }
+  if (status != 200) {
+    if (Storage.exists(partPath)) Storage.remove(partPath);
+    std::snprintf(reasonBuf, reasonBufSize, "skipped(http_%d)", status);
+    failReason = reasonBuf;
+    return false;
+  }
+  if (sizeOverflow) {
+    if (Storage.exists(partPath)) Storage.remove(partPath);
+    failReason = "skipped(too_large)";
+    return false;
+  }
+  if (writeErr) {
+    if (Storage.exists(partPath)) Storage.remove(partPath);
+    failReason = "skipped(sd)";
+    return false;
+  }
+  if (aborted || cbAborted || !complete || (hasKnownLength && pageBytes != expectedLength) || pageBytes == 0) {
+    if (Storage.exists(partPath)) Storage.remove(partPath);
+    failReason = aborted ? "skipped(timeout)" : "skipped(short_read)";
+    return false;
+  }
+
+  if (!validateBmpFileAtPath(partPath, failReason)) {
+    if (Storage.exists(partPath)) Storage.remove(partPath);
+    return false;
+  }
+
+  if (!Storage.replaceFile(partPath, destPath)) {
+    if (Storage.exists(partPath)) Storage.remove(partPath);
+    failReason = "skipped(sd)";
+    return false;
+  }
+
+  outEtag = sanitizeHeaderValue(http.getHeader("etag"), MAX_ETAG_LEN);
+  return true;
+}
+
+bool syncBoardFromServer(const WifiJoinFn joinWifi, WakeLogEntry& logEntry, char* reasonBuf, const size_t reasonBufSize,
+                         BoardState& outState, uint32_t& outSleepSeconds) {
+  const Config& cfg = getConfig();
+  outSleepSeconds = resolveSleepSeconds(cfg);
+
+  const std::string metaUrl = buildMetaUrl(cfg.baseUrl);
+  if (metaUrl.empty() || !joinWifi) {
+    logEntry.wifiResult = "skip_cfg";
+    logEntry.panelAction = "skipped(cfg)";
+    return false;
+  }
+
+  if (!Storage.ensureDirectoryExists(BOARD_DIR)) {
+    logEntry.wifiResult = "skip";
+    logEntry.panelAction = "skipped(sd)";
+    return false;
+  }
+
+  ScopedWifiTeardown wifiTeardown;
+
+  const unsigned long netStartMs = millis();
+  const unsigned long netDeadlineMs = netStartMs + SYNC_NETWORK_BUDGET_MS;
+  const bool joined = joinWifi(netDeadlineMs);
+  logEntry.wifiMs = millis() - netStartMs;
+  if (!joined) {
+    logEntry.wifiResult = "fail";
+    logEntry.panelAction = "skipped(wifi)";
+    return false;
+  }
+  logEntry.wifiResult = "ok";
+
+  auto prevState = makeUniqueNoThrow<BoardState>();
+  if (!prevState) {
+    LOG_ERR("DASH", "OOM: prev BoardState (%zu bytes)", sizeof(BoardState));
+    logEntry.panelAction = "skipped(oom)";
+    return false;
+  }
+  const bool hadPrevState = loadBoardState(*prevState);
+
+  WifiPowerSaveGuard psGuard;
+  auto httpPtr = makeUniqueNoThrow<freeink::SecureHttpClient>();
+  if (!httpPtr) {
+    LOG_ERR("DASH", "OOM: SecureHttpClient (%zu bytes)", sizeof(freeink::SecureHttpClient));
+    logEntry.panelAction = "skipped(oom)";
+    return false;
+  }
+
+  freeink::SecureHttpClient& http = *httpPtr;
+  http.setUserAgent("CrossPoint-Dashboard");
+  http.setInsecure();
+  http.setReserveFullRecord(true);
+  http.setReuse(true);
+
+  const auto shouldAbort = [netDeadlineMs]() {
+    resetTaskWatchdogIfSubscribed();
+    return static_cast<long>(millis() - netDeadlineMs) >= 0;
+  };
+
+  const long remaining = static_cast<long>(netDeadlineMs - millis());
+  if (remaining <= 0) {
+    logEntry.panelAction = "skipped(timeout)";
+    return false;
+  }
+
+  http.setTimeout(static_cast<uint32_t>(remaining));
+  if (!http.begin(metaUrl)) {
+    logEntry.panelAction = "skipped(cfg)";
+    return false;
+  }
+  if (!http.connect(shouldAbort)) {
+    logEntry.httpStatus = -1;
+    logEntry.panelAction = (http.aborted() || shouldAbort()) ? "skipped(timeout)" : "skipped(net)";
+    http.end();
+    return false;
+  }
+
+  if (!cfg.token.empty()) {
+    http.addHeader("X-Board-Token", cfg.token);
+  }
+
+  std::string metaBody;
+  metaBody.reserve(4096u);
+  bool metaOverflow = false;
+  const int metaStatus = http.GET(
+      [&](const uint8_t* data, const size_t len) {
+        if (http.getStatus() != 200) return false;
+        if (len > MAX_META_BODY_BYTES || metaBody.size() > MAX_META_BODY_BYTES - len) {
+          metaOverflow = true;
+          return false;
+        }
+        metaBody.append(reinterpret_cast<const char*>(data), len);
+        return true;
+      },
+      shouldAbort);
+
+  logEntry.httpStatus = metaStatus;
+  logEntry.bytesReceived += metaBody.size();
+
+  if (metaStatus == 401) {
+    logEntry.panelAction = "skipped(401)";
+    http.end();
+    return false;
+  }
+  if (metaStatus < 0) {
+    logEntry.panelAction = http.aborted() ? "skipped(timeout)" : "skipped(net)";
+    http.end();
+    return false;
+  }
+  if (metaStatus != 200) {
+    std::snprintf(reasonBuf, reasonBufSize, "skipped(meta_%d)", metaStatus);
+    logEntry.panelAction = reasonBuf;
+    http.end();
+    return false;
+  }
+  if (metaOverflow || http.aborted() || !http.responseComplete()) {
+    logEntry.panelAction = "skipped(bad_meta)";
+    http.end();
+    return false;
+  }
+
+  auto meta = makeUniqueNoThrow<MetaInfo>();
+  if (!meta) {
+    LOG_ERR("DASH", "OOM: MetaInfo (%zu bytes)", sizeof(MetaInfo));
+    logEntry.panelAction = "skipped(oom)";
+    http.end();
+    return false;
+  }
+  const bool metaParsed = parseMetaPayload(metaBody, *meta);
+  std::string().swap(metaBody);
+  if (!metaParsed) {
+    logEntry.panelAction = "skipped(bad_meta)";
+    http.end();
+    return false;
+  }
+
+  // Server meta next_wake_seconds is the single source of truth for wake cadence.
+  if (meta->nextWakeSeconds > 0u) {
+    outSleepSeconds = clampIntervalSeconds(meta->nextWakeSeconds);
+  }
+
+  auto nextState = makeUniqueNoThrow<BoardState>();
+  if (!nextState) {
+    LOG_ERR("DASH", "OOM: next BoardState (%zu bytes)", sizeof(BoardState));
+    logEntry.panelAction = "skipped(oom)";
+    http.end();
+    return false;
+  }
+  nextState->pageCount = meta->pageCount;
+  nextState->showPage = meta->showPage;
+  nextState->lastDisplayedPage =
+      (hadPrevState && prevState->lastDisplayedPage >= 1u && prevState->lastDisplayedPage <= meta->pageCount)
+          ? prevState->lastDisplayedPage
+          : meta->showPage;
+  nextState->nextWakeSeconds = outSleepSeconds;
+  nextState->nextPageAt = meta->nextPageAt;
+  nextState->titles = meta->titles;
+
+  const char* failReason = "skipped(net)";
+
+  for (uint8_t i = 0; i < meta->pageCount; ++i) {
+    const uint8_t pageNum = static_cast<uint8_t>(i + 1u);
+    const std::string& prevEtag = hadPrevState ? prevState->etags[i] : std::string{};
+    const std::string& inlineEtag = meta->inlineEtags[i];
+
+    if (!inlineEtag.empty() && !prevEtag.empty() && inlineEtag == prevEtag && hasValidCachedPage(pageNum)) {
+      nextState->etags[i] = prevEtag;
+      continue;
+    }
+
+    std::string newEtag;
+    int pageStatus = 0;
+    if (!downloadSinglePage(http, cfg, pageNum, prevEtag, netDeadlineMs, shouldAbort, newEtag, logEntry.bytesReceived,
+                            pageStatus, failReason, reasonBuf, reasonBufSize)) {
+      logEntry.httpStatus = pageStatus;
+      logEntry.panelAction = failReason;
+      http.end();
+      return false;
+    }
+    logEntry.httpStatus = pageStatus;
+    if (!newEtag.empty()) {
+      nextState->etags[i] = newEtag;
+    } else if (!inlineEtag.empty()) {
+      nextState->etags[i] = inlineEtag;
+    } else {
+      nextState->etags[i] = prevEtag;
+    }
+  }
+
+  http.end();
+
+  for (uint8_t stale = static_cast<uint8_t>(meta->pageCount + 1u); stale <= MAX_PAGES; ++stale) {
+    char stalePath[48];
+    if (buildPageFilePath(stale, stalePath, sizeof(stalePath)) && Storage.exists(stalePath)) {
+      Storage.remove(stalePath);
+    }
+  }
+
+  char syncTs[28];
+  uint64_t syncEpoch = 0;
+  formatUtcTimestamp(syncTs, sizeof(syncTs), &syncEpoch);
+  nextState->lastSyncEpoch = syncEpoch;
+  nextState->lastSyncTime = syncTs;
+
+  if (!saveBoardState(*nextState) || !hasValidCachedPage(nextState->showPage)) {
+    logEntry.panelAction = "skipped(sd)";
+    return false;
+  }
+
+  outState = std::move(*nextState);
+  return true;
+}
+
+}  // namespace
+
+void handleStorageFailureOnTimerWake(HalGPIO& gpio) {
+  if (rtcState.magic != DASHBOARD_RTC_MAGIC || rtcState.armed == 0 || rtcState.wakeInProgress != 0 ||
+      rtcState.lastIntervalSeconds < MIN_INTERVAL_SECONDS) {
+    return;
+  }
+  initRtcStateIfInvalid();
+
+  char ts[28];
+  formatUtcTimestamp(ts, sizeof(ts));
+
+  const uint32_t sleepSec = clampIntervalSeconds(rtcState.lastIntervalSeconds);
+  uint16_t bat = 0;
+  const bool batValid = powerManager.readBatteryPercentage(bat);
+  WakeLogEntry entry;
+  entry.timestamp = ts;
+  entry.wakeCause = "timer";
+  entry.batteryValid = batValid;
+  entry.batteryPercent = bat;
+  if (batValid && rtcState.lastBatteryPercent >= 0) {
+    entry.hasBatteryDrop = true;
+    entry.batteryDropPercent = static_cast<int>(rtcState.lastBatteryPercent) - static_cast<int>(bat);
+  }
+  if (batValid) {
+    rtcState.lastBatteryPercent = static_cast<int16_t>(bat);
+  }
+  entry.wifiResult = "skip";
+  entry.sleepSeconds = sleepSec;
+  entry.panelAction = "skipped(sd_mount)";
+  entry.totalMs = millis();
+  logCycleResult(entry, /*writeToSd=*/false);
+
+#ifdef ENABLE_SERIAL_LOG
+  logSerial.flush();
+#endif
+  halTiltSensor.deepSleep();
+  powerManager.startDeepSleep(gpio, /*wakeOnHeldButton=*/false, intervalSecondsToUs(sleepSec));
+}
+
+void onBootWithStorage(const HalGPIO::WakeupReason wakeupReason, const bool rebootedFromPanic) {
+  initRtcStateIfInvalid();
+  reloadConfig();
+
+  if (wakeupReason != HalGPIO::WakeupReason::Timer && rtcState.wakeInProgress != 0) {
+    LOG_ERR("DASH", "Recovered from incomplete timer wake (reset=%d, panic=%d)", static_cast<int>(esp_reset_reason()),
+            rebootedFromPanic ? 1 : 0);
+    rtcState.wakeInProgress = 0;
+
+    char ts[28];
+    formatUtcTimestamp(ts, sizeof(ts));
+    WakeLogEntry entry;
+    entry.timestamp = ts;
+    entry.wakeCause = "recovery";
+    entry.wifiResult = "skip";
+    entry.sleepSeconds = resolveSleepSeconds(getConfig());
+    entry.panelAction = "skipped(crash_recovery)";
+    entry.totalMs = millis();
+    logCycleResult(entry, /*writeToSd=*/true);
+  }
+}
+
+void runTimerWake(HalGPIO& gpio, GfxRenderer& renderer, const PrepareDisplayFn prepareDisplay,
+                  const WifiJoinFn joinWifi) {
+  initRtcStateIfInvalid();
+  const Config& cfg = getConfig();
+
+  if (!cfg.enabled) {
+    rtcState.armed = 0;
+    rtcState.wakeInProgress = 0;
+    return;
+  }
+
+  if (rtcState.wakeInProgress != 0) {
+    LOG_ERR("DASH", "Repeated timer-wake entry detected; falling through to normal boot");
+    rtcState.armed = 0;
+    rtcState.wakeInProgress = 0;
+    char ts[28];
+    formatUtcTimestamp(ts, sizeof(ts));
+    WakeLogEntry entry;
+    entry.timestamp = ts;
+    entry.wakeCause = "timer";
+    entry.wifiResult = "skip";
+    entry.sleepSeconds = resolveSleepSeconds(cfg);
+    entry.panelAction = "skipped(boot_loop_guard)";
+    entry.totalMs = millis();
+    logCycleResult(entry, /*writeToSd=*/true);
+    return;
+  }
+
+  ScopedHangWatchdog watchdog;
+  rtcState.armed = 1;
+  rtcState.wakeInProgress = 1;
+
+  char ts[28];
+  formatUtcTimestamp(ts, sizeof(ts));
+
+  WakeLogEntry logEntry;
+  logEntry.timestamp = ts;
+  logEntry.wakeCause = "timer";
+
+  uint16_t bat = 0;
+  const bool batValid = powerManager.readBatteryPercentage(bat);
+  logEntry.batteryValid = batValid;
+  logEntry.batteryPercent = bat;
+  if (batValid && rtcState.lastBatteryPercent >= 0) {
+    logEntry.hasBatteryDrop = true;
+    logEntry.batteryDropPercent = static_cast<int>(rtcState.lastBatteryPercent) - static_cast<int>(bat);
+  }
+  if (batValid) {
+    rtcState.lastBatteryPercent = static_cast<int16_t>(bat);
+  }
+
+  bool syncOk = false;
+  auto newState = makeUniqueNoThrow<BoardState>();
+  uint32_t nextSleepSeconds = resolveSleepSeconds(cfg);
+  char reasonBuf[40] = {};
+
+  if (!newState) {
+    LOG_ERR("DASH", "OOM: timer-wake BoardState (%zu bytes)", sizeof(BoardState));
+    logEntry.panelAction = "skipped(oom)";
+  } else if (batValid && bat < cfg.minBatteryPercent) {
+    logEntry.wifiResult = "skip_low_bat";
+    logEntry.panelAction = "skipped(low_bat)";
+  } else {
+    syncOk = syncBoardFromServer(joinWifi, logEntry, reasonBuf, sizeof(reasonBuf), *newState, nextSleepSeconds);
+  }
+
+  if (WiFi.getMode() != WIFI_MODE_NULL) {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+  }
+
+  if (syncOk && newState) {
+    if (prepareDisplay) {
+      prepareDisplay();
+    }
+    if (DashboardActivity::drawPageToRenderer(renderer, *newState, newState->showPage, HalDisplay::HALF_REFRESH)) {
+      logEntry.paintedPage = newState->showPage;
+      logEntry.panelAction = "painted";
+    } else {
+      logEntry.panelAction = "skipped(render_fail)";
+    }
+    display.deepSleep();
+  }
+
+  logEntry.sleepSeconds = nextSleepSeconds;
+  logEntry.totalMs = millis();
+  logCycleResult(logEntry, /*writeToSd=*/true);
+
+#ifdef ENABLE_SERIAL_LOG
+  logSerial.flush();
+#endif
+
+  rtcState.wakeInProgress = 0;
+  rtcState.lastIntervalSeconds = nextSleepSeconds;
+  watchdog.stop();
+
+  halTiltSensor.deepSleep();
+  Storage.prepareForDeepSleep();
+  powerManager.startDeepSleep(gpio, /*wakeOnHeldButton=*/false, intervalSecondsToUs(nextSleepSeconds));
+}
+
+uint64_t prepareForNormalDeepSleep(const HalPowerManager& pm) {
+  initRtcStateIfInvalid();
+  const Config& cfg = getConfig();
+  if (!cfg.enabled) {
+    rtcState.armed = 0;
+    return 0;
+  }
+  const uint32_t sleepSeconds = resolveSleepSeconds(cfg);
+  rtcState.armed = 1;
+  rtcState.wakeInProgress = 0;
+  rtcState.lastIntervalSeconds = sleepSeconds;
+  uint16_t bat = 0;
+  if (pm.readBatteryPercentage(bat)) {
+    rtcState.lastBatteryPercent = static_cast<int16_t>(bat);
+  }
+  return intervalSecondsToUs(sleepSeconds);
+}
+
+uint64_t pendingTimerWakeUs() {
+  initRtcStateIfInvalid();
+  const Config& cfg = getConfig();
+  if (!cfg.enabled) {
+    rtcState.armed = 0;
+    return 0;
+  }
+  const uint32_t sleepSeconds = resolveSleepSeconds(cfg);
+  rtcState.armed = 1;
+  rtcState.wakeInProgress = 0;
+  rtcState.lastIntervalSeconds = sleepSeconds;
+  return intervalSecondsToUs(sleepSeconds);
+}
+
+}  // namespace dashboard
+
+#endif  // CROSSPOINT_DASHBOARD_ENABLED

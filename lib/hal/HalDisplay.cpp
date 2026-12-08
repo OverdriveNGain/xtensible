@@ -29,8 +29,11 @@ void HalDisplay::begin(bool seamless) {
   }
   // Request resync after specific wakeup events to ensure clean display state.
   const auto wakeupReason = gpio.getWakeupReason();
-  if (wakeupReason == HalGPIO::WakeupReason::PowerButton || wakeupReason == HalGPIO::WakeupReason::AfterFlash ||
-      wakeupReason == HalGPIO::WakeupReason::Other) {
+  if (wakeupReason == HalGPIO::WakeupReason::PowerButton ||
+#if defined(FREEINK_DEVICE_X4PRO) && FREEINK_DEVICE_X4PRO
+      wakeupReason == HalGPIO::WakeupReason::Timer ||
+#endif
+      wakeupReason == HalGPIO::WakeupReason::AfterFlash || wakeupReason == HalGPIO::WakeupReason::Other) {
     einkDisplay.requestResync();
   }
 }

@@ -11,6 +11,7 @@
 #include "SettingsSection.h"
 #include "activities/UiListActivity.h"
 #include "components/OptionPopup.h"
+#include "util/DashboardMode.h"
 
 enum class SettingType { TOGGLE, ENUM, ACTION, VALUE, STRING };
 
@@ -38,6 +39,10 @@ enum class SettingAction {
   ControlsFront,
   ControlsSide,
   ControlsTouch,
+#if CROSSPOINT_DASHBOARD_UI_ENABLED
+  DashboardMode,
+  OpenDashboard,
+#endif
   About,
 };
 

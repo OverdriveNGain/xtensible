@@ -40,6 +40,8 @@
 #include "components/UIThemeTokens.h"
 #include "components/UiAppHelpers.h"
 #include "fontIds.h"
+#include "util/DashboardMode.h"
+#include "util/DashboardStore.h"
 #include "util/PluginEvents.h"
 
 namespace fui = freeink::ui;
@@ -102,7 +104,11 @@ bool belongsToControlsGroup(const SettingInfo& setting, ControlsGroup group) {
 }
 
 // Device-only action rows added per section, beyond the shared list.
+#if CROSSPOINT_DASHBOARD_UI_ENABLED
+constexpr size_t EXTRA_ROWS_PER_SECTION = 8;
+#else
 constexpr size_t EXTRA_ROWS_PER_SECTION = 6;
+#endif
 }  // namespace
 
 void SettingsActivity::rebuildSettings() {
@@ -204,6 +210,10 @@ void SettingsActivity::rebuildSettings() {
     addAction(SettingsSection::General, StrId::STR_CHECK_UPDATES, SettingAction::CheckForUpdates);
     addAction(SettingsSection::General, StrId::STR_SD_FIRMWARE_UPDATE, SettingAction::SdFirmwareUpdate);
   }
+#if CROSSPOINT_DASHBOARD_UI_ENABLED
+  addAction(SettingsSection::General, StrId::STR_NONE_OPT, SettingAction::DashboardMode);
+  addAction(SettingsSection::General, StrId::STR_NONE_OPT, SettingAction::OpenDashboard);
+#endif
   addAction(SettingsSection::General, StrId::STR_ABOUT, SettingAction::About);
   rebuildRowItems();
 }
@@ -234,6 +244,13 @@ void SettingsActivity::rebuildRowItems() {
   for (size_t i = 0; i < settings.size(); i++) {
     fui::ListItem item;
     item.label = I18N.get(settings[i].nameId);
+#if CROSSPOINT_DASHBOARD_UI_ENABLED
+    if (settings[i].action == SettingAction::DashboardMode) {
+      item.label = "Wall Dashboard";
+    } else if (settings[i].action == SettingAction::OpenDashboard) {
+      item.label = "Open Wall Dashboard";
+    }
+#endif
     item.actionValue = static_cast<int16_t>(i);
     rowItems_.push_back(item);
   }
@@ -551,6 +568,14 @@ void SettingsActivity::toggleSelectedSetting() {
           LOG_ERR("SETTINGS", "OOM: KeyboardLayoutsActivity");
         }
         break;
+#if CROSSPOINT_DASHBOARD_UI_ENABLED
+      case SettingAction::DashboardMode:
+        dashboard::setEnabled(!dashboard::isEnabled());
+        return;
+      case SettingAction::OpenDashboard:
+        activityManager.goToDashboard(0);
+        return;
+#endif
       case SettingAction::About:
         if (auto activity = makeUniqueNoThrow<AboutActivity>(renderer, mappedInput)) {
           startActivityForResult(std::move(activity), nullptr);
@@ -666,6 +691,18 @@ void SettingsActivity::buildScreen(UiScreen& screen) {
   // rowValues_ strings (no vector growth).
   for (size_t i = 0; i < settings.size(); i++) {
     const auto& setting = settings[i];
+#if CROSSPOINT_DASHBOARD_UI_ENABLED
+    if (setting.action == SettingAction::DashboardMode) {
+      rowValues_[i].clear();
+      GUI.setCheckboxRow(rowItems_[i], dashboard::isEnabled());
+      continue;
+    }
+    if (setting.action == SettingAction::OpenDashboard) {
+      rowValues_[i].clear();
+      rowItems_[i].value = nullptr;
+      continue;
+    }
+#endif
     const auto labels = setting.enumLabels();
     const bool checkbox = setting.type == SettingType::TOGGLE ||
                           (setting.type == SettingType::ENUM && setting.enumStringValues.empty() &&
@@ -696,9 +733,14 @@ void SettingsActivity::buildScreen(UiScreen& screen) {
 
 void SettingsActivity::drawFooter() {
   const int selected = nav.selected;
-  const bool picker =
-      selected >= 0 && selected < static_cast<int>(settings.size()) &&
-      (settings[selected].type == SettingType::ACTION || settings[selected].nameId == StrId::STR_TIME_TO_SLEEP);
+  const bool validSelection = selected >= 0 && selected < static_cast<int>(settings.size());
+#if CROSSPOINT_DASHBOARD_UI_ENABLED
+  const bool isDashboardToggle = validSelection && settings[selected].action == SettingAction::DashboardMode;
+#else
+  constexpr bool isDashboardToggle = false;
+#endif
+  const bool picker = validSelection && ((settings[selected].type == SettingType::ACTION && !isDashboardToggle) ||
+                                         settings[selected].nameId == StrId::STR_TIME_TO_SLEEP);
   const auto labels =
       mappedInput.mapLabels(tr(STR_BACK), picker ? tr(STR_SELECT) : tr(STR_TOGGLE), tr(STR_DIR_UP), tr(STR_DIR_DOWN));
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);

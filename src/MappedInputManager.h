@@ -127,6 +127,7 @@ class MappedInputManager {
   // is intentionally unused. Other boards retain the bottom-edge Home gesture.
   // The reader menu remains on its existing top-edge gesture and middle tap.
   bool wasHomeGesture() const;
+  bool wasHomeKeyLongPressed() const { return gpio.wasHomeKeyLongPressed(); }
   // Configured one-frame action, independent of the gesture that triggered it.
   HomeButtonAction homeButtonAction() const { return homeAction; }
   void resetHomeButtonInput() const {

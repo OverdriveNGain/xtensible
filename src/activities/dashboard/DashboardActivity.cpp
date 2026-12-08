@@ -1,0 +1,233 @@
+#include "DashboardActivity.h"
+
+#if CROSSPOINT_DASHBOARD_UI_ENABLED
+
+#include <Bitmap.h>
+#include <HalDisplay.h>
+#include <HalStorage.h>
+#include <Logging.h>
+#include <Memory.h>
+
+#include <algorithm>
+#include <cstdio>
+
+#include "fontIds.h"
+#include "util/DashboardStore.h"
+
+namespace {
+
+constexpr int INDICATOR_DOT_MAX_PX = 8;
+constexpr int INDICATOR_DOT_MIN_PX = 5;
+constexpr int INDICATOR_DOT_GAP_PX = 7;
+constexpr int INDICATOR_TEXT_DOTS_GAP_PX = 10;
+
+int pickLargestIndicatorFont(const GfxRenderer& renderer, const int maxHeightPx) {
+  static constexpr int CANDIDATES[] = {
+      NOTOSANS_18_FONT_ID, NOTOSANS_16_FONT_ID, UI_12_FONT_ID, NOTOSANS_14_FONT_ID,
+      NOTOSANS_12_FONT_ID, UI_10_FONT_ID,       SMALL_FONT_ID,
+  };
+
+  int bestFont = SMALL_FONT_ID;
+  int bestLineH = -1;
+  for (const int fontId : CANDIDATES) {
+    const int lh = renderer.getLineHeight(fontId);
+    if (lh > 0 && lh <= maxHeightPx && lh > bestLineH) {
+      bestFont = fontId;
+      bestLineH = lh;
+    }
+  }
+  if (bestLineH <= 0) {
+    return UI_10_FONT_ID;
+  }
+  return bestFont;
+}
+
+void renderPageIndicator(const GfxRenderer& renderer, const uint8_t currentPage, const uint8_t pageCount) {
+  const int screenW = renderer.getScreenWidth();
+  const int screenH = renderer.getScreenHeight();
+  const int bandY = screenH - dashboard::INDICATOR_BAR_HEIGHT;
+
+  int topInset = 0;
+  int rightInset = 0;
+  int bottomInset = 0;
+  int leftInset = 0;
+  renderer.getOrientedViewableTRBL(&topInset, &rightInset, &bottomInset, &leftInset);
+  bottomInset = std::max(0, std::min(bottomInset, 8));
+  leftInset = std::max(0, std::min(leftInset, 16));
+  rightInset = std::max(0, std::min(rightInset, 16));
+
+  // White strip guarantees dark-on-light contrast regardless of underlying page ink.
+  renderer.fillRect(0, bandY, screenW, dashboard::INDICATOR_BAR_HEIGHT, false);
+  renderer.drawLine(0, bandY, screenW - 1, bandY, true);
+
+  const int contentTop = bandY + 2;
+  const int contentBottom = screenH - bottomInset;
+  const int availH = std::max(10, contentBottom - contentTop);
+  const int fontId = pickLargestIndicatorFont(renderer, availH);
+  const int lineH = std::max(1, renderer.getLineHeight(fontId));
+
+  char label[24];
+  std::snprintf(label, sizeof(label), "%u/%u", static_cast<unsigned>(currentPage), static_cast<unsigned>(pageCount));
+  const int textW = renderer.getTextWidth(fontId, label);
+  const int textY = contentTop + std::max(0, (availH - lineH) / 2);
+
+  const int total = static_cast<int>(pageCount);
+  const int availW = std::max(40, screenW - leftInset - rightInset - 8);
+  int dotSize = std::max(INDICATOR_DOT_MIN_PX, std::min(INDICATOR_DOT_MAX_PX, availH - 6));
+  int dotGap = INDICATOR_DOT_GAP_PX;
+  int dotsW = (total > 0) ? (total * dotSize + (total - 1) * dotGap) : 0;
+  const int gapBetween = (total > 0) ? INDICATOR_TEXT_DOTS_GAP_PX : 0;
+
+  while (total > 0 && textW + gapBetween + dotsW > availW && dotGap > 3) {
+    --dotGap;
+    dotsW = total * dotSize + (total - 1) * dotGap;
+  }
+  while (total > 0 && textW + gapBetween + dotsW > availW && dotSize > INDICATOR_DOT_MIN_PX) {
+    --dotSize;
+    dotsW = total * dotSize + (total - 1) * dotGap;
+  }
+
+  const int clusterW = textW + gapBetween + dotsW;
+  const int clusterX = leftInset + std::max(0, ((screenW - leftInset - rightInset) - clusterW) / 2);
+
+  renderer.drawText(fontId, clusterX, textY, label, true);
+
+  if (total > 0) {
+    const int dotStartX = clusterX + textW + gapBetween;
+    const int dotY = contentTop + std::max(0, (availH - dotSize) / 2);
+    const int radius = dotSize / 2;
+    for (int i = 0; i < total; ++i) {
+      const int dotX = dotStartX + i * (dotSize + dotGap);
+      if ((i + 1) == static_cast<int>(currentPage)) {
+        renderer.fillRoundedRect(dotX, dotY, dotSize, dotSize, radius, Color::Black);
+      } else {
+        renderer.drawRoundedRect(dotX, dotY, dotSize, dotSize, 1, radius, true);
+      }
+    }
+  }
+}
+
+}  // namespace
+
+DashboardActivity::DashboardActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const uint8_t initialPage)
+    : Activity("Dashboard", renderer, mappedInput), initialPage(initialPage) {}
+
+void DashboardActivity::onEnter() {
+  Activity::onEnter();
+  dashboard::reloadConfig();
+  if (!dashboard::loadBoardState(boardState)) {
+    boardState = dashboard::BoardState{};
+  }
+
+  if (boardState.pageCount > 0u) {
+    const uint8_t startPage = (initialPage > 0u) ? initialPage : boardState.showPage;
+    currentPage = dashboard::clampPage(startPage, boardState.pageCount);
+  } else {
+    currentPage = 0u;
+  }
+
+  nextRefreshMode = HalDisplay::HALF_REFRESH;
+  requestUpdate();
+}
+
+bool DashboardActivity::handleHomeGesture() {
+  // Require a deliberate long press of Home to escape wall-dashboard mode so
+  // configured short-tap shortcuts do not exit accidentally.
+  return !mappedInput.wasHomeKeyLongPressed();
+}
+
+void DashboardActivity::selectPage(const uint8_t page, const HalDisplay::RefreshMode refreshMode) {
+  if (boardState.pageCount == 0u) return;
+  const uint8_t clamped = dashboard::clampPage(page, boardState.pageCount);
+  if (clamped == 0u) return;
+
+  {
+    RenderLock lock;
+    currentPage = clamped;
+    nextRefreshMode = refreshMode;
+  }
+  dashboard::updateLastDisplayedPage(clamped);
+  requestUpdate();
+}
+
+void DashboardActivity::loop() {
+  if (mappedInput.wasHomeKeyLongPressed()) {
+    mappedInput.resetHomeButtonInput();
+    onGoHome();
+    return;
+  }
+
+  const auto swipe = mappedInput.wasSwipe();
+  if (swipe == MappedInputManager::SwipeDir::Left) {
+    selectPage(dashboard::nextPage(currentPage, boardState.pageCount), HalDisplay::FAST_REFRESH);
+    return;
+  }
+  if (swipe == MappedInputManager::SwipeDir::Right) {
+    selectPage(dashboard::prevPage(currentPage, boardState.pageCount), HalDisplay::FAST_REFRESH);
+    return;
+  }
+
+  if (mappedInput.wasReleased(MappedInputManager::Button::PageForward) ||
+      mappedInput.wasReleased(MappedInputManager::Button::Right)) {
+    selectPage(dashboard::nextPage(currentPage, boardState.pageCount), HalDisplay::FAST_REFRESH);
+    return;
+  }
+  if (mappedInput.wasReleased(MappedInputManager::Button::PageBack) ||
+      mappedInput.wasReleased(MappedInputManager::Button::Left)) {
+    selectPage(dashboard::prevPage(currentPage, boardState.pageCount), HalDisplay::FAST_REFRESH);
+    return;
+  }
+}
+
+bool DashboardActivity::drawPageToRenderer(GfxRenderer& renderer, const dashboard::BoardState& boardState,
+                                           const uint8_t currentPage, const HalDisplay::RefreshMode refreshMode) {
+  // Keep dashboard BMP and 24 px indicator bar in consistent normal polarity
+  // even when reader Night Mode is active.
+  display.setInverted(false);
+  renderer.setOrientation(GfxRenderer::Portrait);
+  renderer.setRenderMode(GfxRenderer::BW);
+  renderer.clearScreen(0xFF);
+
+  const int screenW = renderer.getScreenWidth();
+  const int screenH = renderer.getScreenHeight();
+  bool paintedBmp = false;
+
+  if (boardState.pageCount > 0u && currentPage >= 1u && currentPage <= boardState.pageCount) {
+    char path[48];
+    if (dashboard::buildPageFilePath(currentPage, path, sizeof(path))) {
+      HalFile file;
+      if (Storage.openFileForRead("DASH", path, file)) {
+        auto bitmap = makeUniqueNoThrow<Bitmap>(file, false, false);
+        if (!bitmap) {
+          LOG_ERR("DASH", "OOM: Bitmap (%zu bytes)", sizeof(Bitmap));
+        } else if (bitmap->parseHeaders() == BmpReaderError::Ok && bitmap->is1Bit()) {
+          const int x = (bitmap->getWidth() < screenW) ? (screenW - bitmap->getWidth()) / 2 : 0;
+          const int y = (bitmap->getHeight() < screenH) ? (screenH - bitmap->getHeight()) / 2 : 0;
+          paintedBmp = renderer.drawBitmap(*bitmap, x, y, screenW, screenH, 0, 0);
+        } else {
+          LOG_ERR("DASH", "Invalid dashboard BMP at %s", path);
+        }
+        file.close();
+      } else {
+        LOG_ERR("DASH", "Missing cached page %s", path);
+      }
+    }
+  }
+
+  if (!paintedBmp) {
+    renderer.drawCenteredText(UI_12_FONT_ID, screenH / 2 - 20, "Dashboard empty", true);
+    renderer.drawCenteredText(UI_10_FONT_ID, screenH / 2 + 12, "Hold Home to exit", true);
+  }
+
+  renderPageIndicator(renderer, currentPage, boardState.pageCount);
+  renderer.displayBuffer(refreshMode);
+  return paintedBmp;
+}
+
+void DashboardActivity::render(RenderLock&&) {
+  const HalDisplay::RefreshMode mode = nextRefreshMode;
+  nextRefreshMode = HalDisplay::FAST_REFRESH;
+  drawPageToRenderer(renderer, boardState, currentPage, mode);
+}
+
+#endif  // CROSSPOINT_DASHBOARD_UI_ENABLED

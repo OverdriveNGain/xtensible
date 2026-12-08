@@ -18,6 +18,9 @@
 #include "SdCardFontSystem.h"
 #include "boot_sleep/BootActivity.h"
 #include "boot_sleep/SleepActivity.h"
+#if CROSSPOINT_DASHBOARD_UI_ENABLED
+#include "dashboard/DashboardActivity.h"
+#endif
 #include "browser/OpdsBookBrowserActivity.h"
 #include "components/HeaderBackTapTarget.h"
 #include "components/UiAppHelpers.h"
@@ -367,6 +370,12 @@ void ActivityManager::goToSleep(bool fromTimeout) {
 
 void ActivityManager::goToBoot() { replaceActivity(std::make_unique<BootActivity>(renderer, mappedInput)); }
 
+#if CROSSPOINT_DASHBOARD_UI_ENABLED
+void ActivityManager::goToDashboard(const uint8_t initialPage) {
+  replaceActivity(std::make_unique<DashboardActivity>(renderer, mappedInput, initialPage));
+}
+#endif
+
 void ActivityManager::goToFullScreenMessage(std::string message, EpdFontFamily::Style style) {
   replaceActivity(std::make_unique<FullScreenMessageActivity>(renderer, mappedInput, std::move(message), style));
 }
@@ -427,6 +436,10 @@ bool ActivityManager::isReaderActivity() const {
                      [](const auto& activity) { return activity->isReaderActivity(); }) ||
          (currentActivity && currentActivity->isReaderActivity());
 }
+
+#if CROSSPOINT_DASHBOARD_UI_ENABLED
+bool ActivityManager::isDashboardActivity() const { return currentActivity && currentActivity->name == "Dashboard"; }
+#endif
 
 bool ActivityManager::isForegroundReader() const {
   return pendingAction == PendingAction::None && currentActivity && currentActivity->isReaderActivity();

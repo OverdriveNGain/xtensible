@@ -60,9 +60,12 @@
 #include "platform/UsbSerialJtagHandoff.h"
 #include "sync/SyncEngine.h"
 #include "util/ButtonNavigator.h"
+#include "util/DashboardMode.h"
+#include "util/DashboardStore.h"
 #include "util/PluginEvents.h"
 #include "util/ScreenshotUtil.h"
 #include "util/SlideSwitch.h"
+#include "util/TaskWatchdog.h"
 #include "util/Timezones.h"
 
 #if CROSSPOINT_VECTOR_FONTS
@@ -402,10 +405,10 @@ static std::vector<WifiCredential> pickSleepNetworks() {
 }
 
 // Joins a saved network for work done on the way into sleep.
-// Bounded by a 10-second deadline per network, two networks at most, and
-// skipped below 20% battery; every reason
+// Bounded by a 10-second deadline per network (and optional overall deadlineMs),
+// two networks at most, and skipped below 20% battery; every reason
 // for not connecting is logged, because sleep itself never reports a failure.
-static bool joinWifiForSleep(const bool showPopup) {
+static bool joinWifiForSleep(const bool showPopup, const unsigned long deadlineMs = 0) {
   if (WiFi.status() == WL_CONNECTED) return true;
   // Plugin delivery and book sync both call this; a failed join is not repeated in the same sleep.
   if (sleepJoinFailed) return false;
@@ -427,6 +430,10 @@ static bool joinWifiForSleep(const bool showPopup) {
     LOG_INF("SLP", "Sleep WiFi join skipped: no saved network in range");
     return false;
   }
+  if (deadlineMs != 0 && static_cast<long>(millis() - deadlineMs) >= 0) {
+    LOG_INF("SLP", "Sleep WiFi join skipped: budget exhausted");
+    return false;
+  }
   // A network can be in range and still refuse the join (changed password, weak
   // signal), so a second saved network gets one attempt.
   // Same preparation as the WiFi screen's connect: no SDK-stored network, a
@@ -436,12 +443,21 @@ static bool joinWifiForSleep(const bool showPopup) {
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
   for (const WifiCredential& network : networks) {
+    if (deadlineMs != 0 && static_cast<long>(millis() - deadlineMs) >= 0) break;
     LOG_INF("SLP", "Joining %s", network.ssid.c_str());
     WiFi.disconnect(true, true);
     delay(100);
+    unsigned long joinDeadline = millis() + 10000UL;
+    if (deadlineMs != 0) {
+      const long remaining = static_cast<long>(deadlineMs - millis());
+      if (remaining <= 0) break;
+      if (static_cast<unsigned long>(remaining) < 10000UL) {
+        joinDeadline = deadlineMs;
+      }
+    }
     WiFi.begin(network.ssid.c_str(), network.password.c_str());
-    const unsigned long joinDeadline = millis() + 10000;
-    while (WiFi.status() != WL_CONNECTED && millis() < joinDeadline) {
+    while (WiFi.status() != WL_CONNECTED && static_cast<long>(millis() - joinDeadline) < 0) {
+      resetTaskWatchdogIfSubscribed();
       delay(100);
     }
     if (WiFi.status() == WL_CONNECTED) break;
@@ -579,7 +595,12 @@ static bool holdSleepWhileUsbPowered() {
 // Enter deep sleep mode
 void enterDeepSleep(bool fromTimeout = false) {
   HalPowerManager::Lock powerLock;  // Ensure we are at normal CPU frequency for sleep preparation
-  APP_STATE.lastSleepFromReader = activityManager.isReaderActivity();
+#if CROSSPOINT_DASHBOARD_UI_ENABLED
+  const bool sleepingFromDashboard = activityManager.isDashboardActivity();
+#else
+  const bool sleepingFromDashboard = false;
+#endif
+  APP_STATE.lastSleepFromReader = !sleepingFromDashboard && activityManager.isReaderActivity();
 
   // Light off first: plugin delivery and Sync On Sleep below can hold the device
   // awake for a long time. SETTINGS.frontlightOn keeps the preference for wake.
@@ -594,28 +615,35 @@ void enterDeepSleep(bool fromTimeout = false) {
   const bool bluetoothStopped = bleturner::beforeSleep(2000);
   if (!bluetoothStopped) LOG_ERR("SLP", "Bluetooth did not stop; deferring sleep-event delivery");
   sleepJoinFailed = false;
-  deliverSleepPluginEvents(bluetoothStopped);
+  if (!sleepingFromDashboard) {
+    deliverSleepPluginEvents(bluetoothStopped);
+  }
 
   const bool isQuickResumeSleep =
-      SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::QUICK_RESUME ||
-      (fromTimeout &&
-       SETTINGS.quickResumeSleepScreen == CrossPointSettings::QUICK_RESUME_SLEEP_SCREEN::QUICK_RESUME_AFTER_TIMEOUT);
+      !sleepingFromDashboard &&
+      (SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::QUICK_RESUME ||
+       (fromTimeout &&
+        SETTINGS.quickResumeSleepScreen == CrossPointSettings::QUICK_RESUME_SLEEP_SCREEN::QUICK_RESUME_AFTER_TIMEOUT));
   // Every sleep mode leaves a complete retained frame on the e-ink panel. Keep
   // it visible until the first useful reader or home paint replaces it.
   APP_STATE.showBootScreen = false;
 
   APP_STATE.saveToFile();
 
-  activityManager.goToSleep(fromTimeout);
+  if (!sleepingFromDashboard) {
+    activityManager.goToSleep(fromTimeout);
+  }
 
   if (isQuickResumeSleep) {
     saveSleepFrameBuffer();
-  } else if (Storage.exists(SLEEP_FRAME_FILE)) {
+  } else if (!sleepingFromDashboard && Storage.exists(SLEEP_FRAME_FILE)) {
     // A stale Quick Resume frame must not replace the selected sleep screen during wake.
     Storage.remove(SLEEP_FRAME_FILE);
   }
 
-  syncBookOnSleep(bluetoothStopped);
+  if (!sleepingFromDashboard) {
+    syncBookOnSleep(bluetoothStopped);
+  }
 
   // Tear down WiFi so the modem power domain isn't held alive across deep sleep.
   // Wake from deep sleep is effectively a chip reset, so no state needs to survive.
@@ -630,13 +658,47 @@ void enterDeepSleep(bool fromTimeout = false) {
   const bool wakeOnHeldButton = false;
 #endif
 
+  // Wait for any in-flight render task (especially when sleeping from DashboardActivity,
+  // which skips goToSleep()) before putting display and SDMMC to sleep.
+  RenderLock sleepRenderLock;
+#if CROSSPOINT_DASHBOARD_ENABLED
+  const uint64_t timerWakeUs = dashboard::prepareForNormalDeepSleep(powerManager);
+#endif
   halTiltSensor.deepSleep();
   display.deepSleep();
   Storage.prepareForDeepSleep();
   LOG_DBG("MAIN", "Entering deep sleep");
 
+#if CROSSPOINT_DASHBOARD_ENABLED
+  powerManager.startDeepSleep(gpio, wakeOnHeldButton, timerWakeUs);
+#else
   powerManager.startDeepSleep(gpio, wakeOnHeldButton);
+#endif
 }
+
+void insertBuiltinFonts(GfxRenderer& targetRenderer) {
+  targetRenderer.insertFont(NOTOSANS_14_FONT_ID, notosans14FontFamily);
+#ifndef OMIT_FONTS
+  targetRenderer.insertFont(NOTOSANS_12_FONT_ID, notosans12FontFamily);
+  targetRenderer.insertFont(NOTOSANS_16_FONT_ID, notosans16FontFamily);
+  targetRenderer.insertFont(NOTOSANS_18_FONT_ID, notosans18FontFamily);
+#endif  // OMIT_FONTS
+  targetRenderer.insertFont(UI_10_FONT_ID, ui10FontFamily);
+  targetRenderer.insertFont(UI_12_FONT_ID, ui12FontFamily);
+  targetRenderer.insertFont(SMALL_FONT_ID, smallFontFamily);
+}
+
+#if CROSSPOINT_DASHBOARD_ENABLED
+void setupDisplayForDashboardWake() {
+#if !FREEINK_MCU_C3
+  freeink::applyXteinkDisplayController();
+#endif
+  display.begin(/*seamless=*/true);
+  renderer.begin();
+  display.setInverted(false);
+  insertBuiltinFonts(renderer);
+}
+#endif
 
 void setupDisplayAndFonts(bool seamless = false) {
 #if !FREEINK_MCU_C3
@@ -663,15 +725,7 @@ void setupDisplayAndFonts(bool seamless = false) {
   }
   fontCacheManager.setFontDecompressor(&fontDecompressor);
   renderer.setFontCacheManager(&fontCacheManager);
-  renderer.insertFont(NOTOSANS_14_FONT_ID, notosans14FontFamily);
-#ifndef OMIT_FONTS
-  renderer.insertFont(NOTOSANS_12_FONT_ID, notosans12FontFamily);
-  renderer.insertFont(NOTOSANS_16_FONT_ID, notosans16FontFamily);
-  renderer.insertFont(NOTOSANS_18_FONT_ID, notosans18FontFamily);
-#endif  // OMIT_FONTS
-  renderer.insertFont(UI_10_FONT_ID, ui10FontFamily);
-  renderer.insertFont(UI_12_FONT_ID, ui12FontFamily);
-  renderer.insertFont(SMALL_FONT_ID, smallFontFamily);
+  insertBuiltinFonts(renderer);
 
   sdFontSystem.begin(renderer, smallFontFamily, ui10FontFamily, ui12FontFamily);
 
@@ -762,12 +816,27 @@ void setup() {
   // We need 6 open files concurrently when parsing a new chapter
   if (!Storage.begin()) {
     LOG_ERR("MAIN", "SD card initialization failed");
+#if CROSSPOINT_DASHBOARD_ENABLED
+    if (wakeupReason == HalGPIO::WakeupReason::Timer && !rebootedFromPanic) {
+      dashboard::handleStorageFailureOnTimerWake(gpio);
+    }
+#endif
     setupDisplayAndFonts(isSilentReboot);
     activityManager.goToFullScreenMessage("SD card error", EpdFontFamily::BOLD);
     return;
   }
 
   HalSystem::checkPanic();
+
+#if CROSSPOINT_DASHBOARD_ENABLED
+  dashboard::onBootWithStorage(wakeupReason, rebootedFromPanic);
+  if (wakeupReason == HalGPIO::WakeupReason::Timer && !rebootedFromPanic) {
+    dashboard::runTimerWake(gpio, renderer, setupDisplayForDashboardWake,
+                            [](const unsigned long deadlineMs) { return joinWifiForSleep(false, deadlineMs); });
+  }
+#elif CROSSPOINT_DASHBOARD_UI_ENABLED
+  dashboard::reloadConfig();
+#endif
 
   APP_STATE.loadFromFile();
   const bool isSleepWake = wakeupReason == HalGPIO::WakeupReason::PowerButton;
@@ -816,22 +885,34 @@ void setup() {
   bleturner::begin(pageturner::host, SETTINGS.ble);
 
   switch (wakeupReason) {
-    case HalGPIO::WakeupReason::PowerButton:
+    case HalGPIO::WakeupReason::PowerButton: {
       // With Short Power Button Press = Sleep, a single click wakes on any
       // device; otherwise the button must still be held (ghost-wake debounce).
       // Picco: plugging in USB pulses the wake line; power on, as stock does.
+#if CROSSPOINT_DASHBOARD_ENABLED
+      const uint64_t pendingTimerUs = dashboard::pendingTimerWakeUs();
+#endif
       if (!wakeHoldVerified && SETTINGS.shortPwrBtn != CrossPointSettings::SHORT_PWRBTN::SLEEP &&
           !(FREEINK_DEVICE_PICCO && gpio.isUsbConnected())) {
         LOG_DBG("MAIN", "Power-button wake not held through verification, sleeping");
         Storage.prepareForDeepSleep();
+#if CROSSPOINT_DASHBOARD_ENABLED
+        powerManager.startDeepSleep(gpio, false, pendingTimerUs);
+#else
         powerManager.startDeepSleep(gpio);
+#endif
       }
       if (!eegoWakeHeld && SETTINGS.shortPwrBtn != CrossPointSettings::SHORT_PWRBTN::SLEEP) {
         LOG_DBG("MAIN", "Power-button wake released before %lu ms, sleeping", EEGO_WAKE_HOLD_MS);
         Storage.prepareForDeepSleep();
+#if CROSSPOINT_DASHBOARD_ENABLED
+        powerManager.startDeepSleep(gpio, false, pendingTimerUs);
+#else
         powerManager.startDeepSleep(gpio);
+#endif
       }
       break;
+    }
     case HalGPIO::WakeupReason::AfterUSBPower:
       // Most devices return to sleep after a USB-powered cold boot.
       LOG_DBG("MAIN", "Wakeup reason: After USB Power");
@@ -850,8 +931,11 @@ void setup() {
       powerManager.startDeepSleep(gpio);
       break;
 #endif
+#if !defined(SIMULATOR)
+    case HalGPIO::WakeupReason::Timer:
+#endif
     case HalGPIO::WakeupReason::AfterFlash:
-      // After flashing, just proceed to boot
+      // After flashing, just proceed to boot (Timer falls through only if dashboard is disabled or recovering)
     case HalGPIO::WakeupReason::Other:
     default:
       break;
@@ -947,6 +1031,10 @@ void setup() {
     // through to the sleep-wake "resume reader" logic, which fires on stale
     // openEpubPath + lastSleepFromReader from a prior session.
     activityManager.goHome();
+#if CROSSPOINT_DASHBOARD_UI_ENABLED
+  } else if (!mappedInputManager.isPressed(MappedInputManager::Button::Back) && dashboard::isEnabled()) {
+    activityManager.goToDashboard(0);
+#endif
   } else if (APP_STATE.openEpubPath.empty() || !APP_STATE.lastSleepFromReader ||
              mappedInputManager.isPressed(MappedInputManager::Button::Back) || APP_STATE.readerActivityLoadCount > 0) {
     // Boot to home screen if no book is open, last sleep was not from reader, back button is held, or reader activity

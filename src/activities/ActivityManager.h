@@ -13,6 +13,7 @@
 #include "GfxRenderer.h"
 #include "MappedInputManager.h"
 #include "settings/SettingsSection.h"
+#include "util/DashboardMode.h"
 #include "util/ScreenshotInfo.h"
 
 class Activity;    // forward declaration
@@ -96,6 +97,9 @@ class ActivityManager {
   void goToReader(std::string path, bool allowFastInitialRefresh = false);
   void goToSleep(bool fromTimeout = false);
   void goToBoot();
+#if CROSSPOINT_DASHBOARD_UI_ENABLED
+  void goToDashboard(uint8_t initialPage = 0);
+#endif
   void goToFullScreenMessage(std::string message, EpdFontFamily::Style style = EpdFontFamily::REGULAR);
   void goToCrashReport();
   void goHome(HomeMenuItem initialMenuItem = HomeMenuItem::NONE, bool cleanInitialRefresh = false);
@@ -110,6 +114,9 @@ class ActivityManager {
   bool preventAutoSleep() const;
   bool requiresExclusiveStorageLoop() const;
   bool isReaderActivity() const;
+#if CROSSPOINT_DASHBOARD_UI_ENABLED
+  bool isDashboardActivity() const;
+#endif
   // Bluetooth page turner (lib/BlePageTurner): the book in front, whether it has painted a page, and
   // a page or chapter turn from a remote. False when no book in front took the turn.
   bool isForegroundReader() const;
