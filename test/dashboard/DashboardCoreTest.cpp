@@ -412,3 +412,62 @@ TEST(DashboardCore, BuildsMetaForceAndActionUrls) {
   EXPECT_EQ(dashboard::buildReminderDonePayload(12, 42),
             "{\"action\":\"reminder_done\",\"reminder_id\":12,\"occurrence_id\":42}");
 }
+
+TEST(DashboardCore, ComputesNextSyncEstimateSnapshot) {
+  dashboard::Config cfg;
+  cfg.enabled = false;
+  cfg.intervalSeconds = 1800;
+
+  dashboard::BoardState state;
+  state.nextWakeSeconds = 1800;
+  state.lastSyncEpoch = 1760000000ULL;
+
+  // Disabled dashboard reports Disabled regardless of state/clock.
+  const auto disabled = dashboard::computeNextSyncEstimate(cfg, state, true, 1760000600ULL);
+  EXPECT_EQ(disabled.status, dashboard::NextSyncStatus::Disabled);
+  EXPECT_EQ(disabled.remainingSeconds, 0u);
+  EXPECT_EQ(disabled.armedSeconds, 0u);
+
+  cfg.enabled = true;
+
+  // Countdown while nowEpoch < lastSyncEpoch + armed.
+  const auto countdown = dashboard::computeNextSyncEstimate(cfg, state, true, 1760000600ULL);
+  EXPECT_EQ(countdown.status, dashboard::NextSyncStatus::Countdown);
+  EXPECT_EQ(countdown.remainingSeconds, 1200u);
+  EXPECT_EQ(countdown.armedSeconds, 1800u);
+
+  // Clock behind lastSyncEpoch clamps remainingSeconds to armedSeconds.
+  const auto clockBehind = dashboard::computeNextSyncEstimate(cfg, state, true, 1759999000ULL);
+  EXPECT_EQ(clockBehind.status, dashboard::NextSyncStatus::Countdown);
+  EXPECT_EQ(clockBehind.remainingSeconds, 1800u);
+  EXPECT_EQ(clockBehind.armedSeconds, 1800u);
+
+  // At or past targetEpoch reports Due (0s remaining, armedSeconds still reported).
+  const auto dueExact = dashboard::computeNextSyncEstimate(cfg, state, true, 1760001800ULL);
+  EXPECT_EQ(dueExact.status, dashboard::NextSyncStatus::Due);
+  EXPECT_EQ(dueExact.remainingSeconds, 0u);
+  EXPECT_EQ(dueExact.armedSeconds, 1800u);
+
+  const auto duePast = dashboard::computeNextSyncEstimate(cfg, state, true, 1760005000ULL);
+  EXPECT_EQ(duePast.status, dashboard::NextSyncStatus::Due);
+  EXPECT_EQ(duePast.remainingSeconds, 0u);
+  EXPECT_EQ(duePast.armedSeconds, 1800u);
+
+  // Missing state, missing lastSyncEpoch, or unset system clock falls back to AfterSleep.
+  const auto noState = dashboard::computeNextSyncEstimate(cfg, state, false, 1760000600ULL);
+  EXPECT_EQ(noState.status, dashboard::NextSyncStatus::AfterSleep);
+  EXPECT_EQ(noState.remainingSeconds, 1800u);
+  EXPECT_EQ(noState.armedSeconds, 1800u);
+
+  dashboard::BoardState unsynced = state;
+  unsynced.lastSyncEpoch = 0;
+  const auto noSyncEpoch = dashboard::computeNextSyncEstimate(cfg, unsynced, true, 1760000600ULL);
+  EXPECT_EQ(noSyncEpoch.status, dashboard::NextSyncStatus::AfterSleep);
+  EXPECT_EQ(noSyncEpoch.remainingSeconds, 1800u);
+  EXPECT_EQ(noSyncEpoch.armedSeconds, 1800u);
+
+  const auto unsetClock = dashboard::computeNextSyncEstimate(cfg, state, true, 0ULL);
+  EXPECT_EQ(unsetClock.status, dashboard::NextSyncStatus::AfterSleep);
+  EXPECT_EQ(unsetClock.remainingSeconds, 1800u);
+  EXPECT_EQ(unsetClock.armedSeconds, 1800u);
+}

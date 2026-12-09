@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include "util/DashboardMode.h"
+
 // Structure to hold file information
 struct FileInfo {
   String name;
@@ -155,6 +157,12 @@ class CrossPointWebServer {
   void handleGetWifiNetworks() const;
   void handlePostWifiNetwork();
   void handleDeleteWifiNetwork();
+
+#if CROSSPOINT_DASHBOARD_UI_ENABLED
+  // Wall Dashboard configuration handlers (X4 Pro)
+  void handleGetDashboardConfig() const;
+  void handlePostDashboardConfig();
+#endif
 
   // Missing or malformed JSON sends a 400 response and returns false.
   bool readJsonBody(JsonDocument& out) const;

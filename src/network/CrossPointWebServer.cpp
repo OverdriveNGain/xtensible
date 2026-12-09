@@ -62,6 +62,9 @@
 #include "html/js/jszip_minJs.generated.h"
 #include "html/js/plugin_hostJs.generated.h"
 #include "util/BookCacheUtils.h"
+#if CROSSPOINT_DASHBOARD_UI_ENABLED
+#include "util/DashboardStore.h"
+#endif
 #include "util/DictionaryRegistry.h"
 #include "util/FirmwareIdentity.h"
 #include "util/PluginHttp.h"
@@ -361,6 +364,10 @@ class CrossPointWebServer::RouteHandler final : public RequestHandler {
         {"/api/wifi", HTTP_GET, [](S& s) { s.handleGetWifiNetworks(); }, nullptr},
         {"/api/wifi", HTTP_POST, [](S& s) { s.handlePostWifiNetwork(); }, nullptr},
         {"/api/wifi/delete", HTTP_POST, [](S& s) { s.handleDeleteWifiNetwork(); }, nullptr},
+#if CROSSPOINT_DASHBOARD_UI_ENABLED
+        {"/api/dashboard", HTTP_GET, [](S& s) { s.handleGetDashboardConfig(); }, nullptr},
+        {"/api/dashboard", HTTP_POST, [](S& s) { s.handlePostDashboardConfig(); }, nullptr},
+#endif
     };
     for (const Route& route : ROUTES) {
       if (route.method == method && uri == route.path) return &route;
@@ -2087,6 +2094,156 @@ void CrossPointWebServer::handleDeleteWifiNetwork() {
   LOG_DBG("WEB", "Deleted Wi-Fi network at index %d (SSID: %s)", idx, ssid->c_str());
   server->send(200, "text/plain", "OK");
 }
+
+#if CROSSPOINT_DASHBOARD_UI_ENABLED
+
+// ---- Wall Dashboard Config API (X4 Pro) ----
+
+void CrossPointWebServer::handleGetDashboardConfig() const {
+  dashboard::reloadConfig();
+  const dashboard::Config& cfg = dashboard::getConfig();
+
+  JsonDocument doc;
+  doc["enabled"] = cfg.enabled;
+  doc["baseUrl"] = cfg.baseUrl;
+  // Never expose the board token over the API — only indicate whether one is set.
+  doc["hasToken"] = !cfg.token.empty();
+  doc["intervalSeconds"] = cfg.intervalSeconds;
+  doc["minBatteryPercent"] = cfg.minBatteryPercent;
+  doc["orientation"] = dashboard::orientationToString(cfg.orientation);
+  doc["fullRefreshEvery"] = cfg.fullRefreshEvery;
+
+  if (doc.overflowed()) {
+    server->send(503, "application/json", "{\"error\":\"out of memory\"}");
+    return;
+  }
+
+  sendJson(doc);
+  LOG_DBG("WEB", "Served dashboard config API");
+}
+
+void CrossPointWebServer::handlePostDashboardConfig() {
+  JsonDocument doc;
+  if (!readJsonBody(doc)) return;
+
+  if (!doc.is<JsonObject>()) {
+    server->send(400, "text/plain", "Expected JSON object");
+    return;
+  }
+
+  auto trimWhitespace = [](std::string_view sv) {
+    const auto isTrim = [](const char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    while (!sv.empty() && isTrim(sv.front())) sv.remove_prefix(1);
+    while (!sv.empty() && isTrim(sv.back())) sv.remove_suffix(1);
+    return sv;
+  };
+
+  if (!dashboard::reloadConfig() && Storage.exists(dashboard::CONFIG_PATH)) {
+    server->send(503, "text/plain", "Failed to read existing dashboard config");
+    return;
+  }
+  dashboard::Config next = dashboard::getConfig();
+
+  const JsonVariantConst enabledVal = doc["enabled"];
+  if (!enabledVal.isNull()) {
+    if (!enabledVal.is<bool>()) {
+      server->send(400, "text/plain", "Invalid enabled");
+      return;
+    }
+    next.enabled = enabledVal.as<bool>();
+  }
+
+  const JsonVariantConst baseUrlVal = doc["baseUrl"];
+  if (!baseUrlVal.isNull()) {
+    if (!baseUrlVal.is<const char*>()) {
+      server->send(400, "text/plain", "Invalid baseUrl");
+      return;
+    }
+    const std::string_view rawUrl = trimWhitespace(baseUrlVal.as<std::string_view>());
+    if (rawUrl.empty()) {
+      next.baseUrl.clear();
+    } else {
+      const std::string sanitized = dashboard::sanitizeHeaderValue(rawUrl, dashboard::MAX_URL_LEN);
+      if (sanitized.empty() || !dashboard::isValidBaseUrl(sanitized)) {
+        server->send(400, "text/plain", "Invalid baseUrl (must be http(s):// and <= 256 chars)");
+        return;
+      }
+      next.baseUrl = sanitized;
+    }
+  }
+
+  // Preserve existing token when omitted or null; allow explicit empty/whitespace string to clear it.
+  const JsonVariantConst tokenVal = doc["token"];
+  if (!tokenVal.isNull()) {
+    if (!tokenVal.is<const char*>()) {
+      server->send(400, "text/plain", "Invalid token");
+      return;
+    }
+    const std::string_view rawToken = trimWhitespace(tokenVal.as<std::string_view>());
+    if (rawToken.empty()) {
+      next.token.clear();
+    } else {
+      const std::string sanitized = dashboard::sanitizeHeaderValue(rawToken, dashboard::MAX_TOKEN_LEN);
+      if (sanitized.empty()) {
+        server->send(400, "text/plain", "Invalid token (invalid characters or > 256 chars)");
+        return;
+      }
+      next.token = sanitized;
+    }
+  }
+
+  const JsonVariantConst intervalVal = doc["intervalSeconds"];
+  if (!intervalVal.isNull()) {
+    if (!intervalVal.is<uint64_t>() && !(intervalVal.is<int64_t>() && intervalVal.as<int64_t>() >= 0)) {
+      server->send(400, "text/plain", "Invalid intervalSeconds");
+      return;
+    }
+    next.intervalSeconds = dashboard::clampIntervalSeconds(intervalVal.as<uint64_t>());
+  }
+
+  const JsonVariantConst minBatteryVal = doc["minBatteryPercent"];
+  if (!minBatteryVal.isNull()) {
+    if (!minBatteryVal.is<int>()) {
+      server->send(400, "text/plain", "Invalid minBatteryPercent");
+      return;
+    }
+    next.minBatteryPercent = dashboard::clampMinBatteryPercent(minBatteryVal.as<int>());
+  }
+
+  const JsonVariantConst orientationVal = doc["orientation"];
+  if (!orientationVal.isNull()) {
+    if (!orientationVal.is<const char*>()) {
+      server->send(400, "text/plain", "Invalid orientation");
+      return;
+    }
+    const std::string_view rawOrientation = orientationVal.as<std::string_view>();
+    const auto parsedOrientation = dashboard::tryParseOrientation(rawOrientation);
+    if (!parsedOrientation) {
+      server->send(400, "text/plain", "Invalid orientation");
+      return;
+    }
+    next.orientation = *parsedOrientation;
+  }
+
+  const JsonVariantConst fullRefreshVal = doc["fullRefreshEvery"];
+  if (!fullRefreshVal.isNull()) {
+    if (!fullRefreshVal.is<int>()) {
+      server->send(400, "text/plain", "Invalid fullRefreshEvery");
+      return;
+    }
+    next.fullRefreshEvery = dashboard::clampFullRefreshEvery(fullRefreshVal.as<int>());
+  }
+
+  if (!dashboard::saveConfig(next)) {
+    server->send(500, "text/plain", "Failed to save dashboard config");
+    return;
+  }
+
+  LOG_DBG("WEB", "Saved dashboard config (enabled=%d, hasToken=%d)", next.enabled ? 1 : 0, next.token.empty() ? 0 : 1);
+  server->send(200, "text/plain", "OK");
+}
+
+#endif  // CROSSPOINT_DASHBOARD_UI_ENABLED
 
 // ---------------------------------------------------------------------------
 // Browser-side plugins (JS on the SD card)

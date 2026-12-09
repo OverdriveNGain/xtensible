@@ -69,6 +69,37 @@ void DashboardDiagnosticsActivity::collectDiagnostics() {
   rawLines.emplace_back(std::string("Last sync: ") +
                         (hasState && !state.lastSyncTime.empty() ? state.lastSyncTime : "never"));
 
+  {
+    const uint64_t nowEpoch = dashboard::currentUtcEpoch();
+    const auto nextSync = dashboard::computeNextSyncEstimate(cfg, state, hasState, nowEpoch);
+    char nextBuf[72];
+    switch (nextSync.status) {
+      case dashboard::NextSyncStatus::Disabled:
+        std::snprintf(nextBuf, sizeof(nextBuf), "Next sync in: disabled");
+        break;
+      case dashboard::NextSyncStatus::Countdown:
+        if (nextSync.remainingSeconds != nextSync.armedSeconds) {
+          std::snprintf(nextBuf, sizeof(nextBuf), "Next sync in: %lus (sleep arm: %lus)",
+                        static_cast<unsigned long>(nextSync.remainingSeconds),
+                        static_cast<unsigned long>(nextSync.armedSeconds));
+        } else {
+          std::snprintf(nextBuf, sizeof(nextBuf), "Next sync in: %lus",
+                        static_cast<unsigned long>(nextSync.remainingSeconds));
+        }
+        break;
+      case dashboard::NextSyncStatus::Due:
+        std::snprintf(nextBuf, sizeof(nextBuf), "Next sync in: 0s (due; sleep arm: %lus)",
+                      static_cast<unsigned long>(nextSync.armedSeconds));
+        break;
+      case dashboard::NextSyncStatus::AfterSleep:
+      default:
+        std::snprintf(nextBuf, sizeof(nextBuf), "Next sync in: %lus (after sleep)",
+                      static_cast<unsigned long>(nextSync.armedSeconds));
+        break;
+    }
+    rawLines.emplace_back(nextBuf);
+  }
+
   const dashboard::Orientation effectiveOrientation =
       dashboard::resolveCanvasOrientation(state.orientation, cfg.orientation);
   rawLines.emplace_back(std::string("Orientation: ") + dashboard::orientationToString(effectiveOrientation) +

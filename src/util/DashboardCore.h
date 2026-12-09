@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -40,6 +41,7 @@ inline constexpr size_t MIN_BMP_HEADER_BYTES = 54u;
 inline constexpr size_t MAX_URL_LEN = 256u;
 inline constexpr size_t MAX_TOKEN_LEN = 256u;
 inline constexpr size_t MAX_ETAG_LEN = 128u;
+inline constexpr uint64_t MIN_VALID_EPOCH = 1700000000ULL;
 
 enum class Orientation : uint8_t {
   Auto = 0,
@@ -59,7 +61,7 @@ inline const char* orientationToString(const Orientation orientation) {
   return "auto";
 }
 
-inline Orientation parseOrientation(const std::string_view raw, const Orientation fallback = Orientation::Auto) {
+inline std::optional<Orientation> tryParseOrientation(const std::string_view raw) {
   auto iequals = [](const std::string_view a, const std::string_view b) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {
@@ -71,7 +73,11 @@ inline Orientation parseOrientation(const std::string_view raw, const Orientatio
   if (iequals(raw, "portrait")) return Orientation::Portrait;
   if (iequals(raw, "landscape")) return Orientation::Landscape;
   if (iequals(raw, "auto")) return Orientation::Auto;
-  return fallback;
+  return std::nullopt;
+}
+
+inline Orientation parseOrientation(const std::string_view raw, const Orientation fallback = Orientation::Auto) {
+  return tryParseOrientation(raw).value_or(fallback);
 }
 
 inline Orientation resolveCanvasOrientation(const Orientation stateOrientation, const Orientation configOrientation) {
@@ -192,6 +198,38 @@ inline uint32_t clampIntervalSeconds(const uint64_t rawSeconds) {
 
 inline uint64_t intervalSecondsToUs(const uint32_t seconds) {
   return static_cast<uint64_t>(clampIntervalSeconds(seconds)) * 1000000ULL;
+}
+
+enum class NextSyncStatus : uint8_t {
+  Disabled = 0,
+  Countdown = 1,
+  Due = 2,
+  AfterSleep = 3,
+};
+
+struct NextSyncEstimate {
+  NextSyncStatus status = NextSyncStatus::Disabled;
+  uint32_t remainingSeconds = 0;
+  uint32_t armedSeconds = 0;
+};
+
+inline NextSyncEstimate computeNextSyncEstimate(const Config& cfg, const BoardState& state, const bool hasState,
+                                                const uint64_t nowEpoch) {
+  if (!cfg.enabled) {
+    return {NextSyncStatus::Disabled, 0u, 0u};
+  }
+  const uint32_t armed = (hasState && state.nextWakeSeconds > 0u) ? clampIntervalSeconds(state.nextWakeSeconds)
+                                                                  : clampIntervalSeconds(cfg.intervalSeconds);
+  if (hasState && state.lastSyncEpoch > MIN_VALID_EPOCH && state.nextWakeSeconds > 0u && nowEpoch > MIN_VALID_EPOCH) {
+    const uint64_t targetEpoch = state.lastSyncEpoch + static_cast<uint64_t>(armed);
+    if (nowEpoch < targetEpoch) {
+      const uint64_t diff = targetEpoch - nowEpoch;
+      const uint32_t clamped = (diff > static_cast<uint64_t>(armed)) ? armed : static_cast<uint32_t>(diff);
+      return {NextSyncStatus::Countdown, clamped, armed};
+    }
+    return {NextSyncStatus::Due, 0u, armed};
+  }
+  return {NextSyncStatus::AfterSleep, armed, armed};
 }
 
 inline uint8_t clampMinBatteryPercent(const int rawPercent) {

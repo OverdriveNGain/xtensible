@@ -4,7 +4,6 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
-#include <HalClock.h>
 #include <HalDisplay.h>
 #include <HalStorage.h>
 #include <HalTiltSensor.h>
@@ -16,11 +15,13 @@
 #include <esp_system.h>
 #include <esp_timer.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <string>
+#include <vector>
 
 #include "DashboardCore.h"
 #include "DashboardStore.h"
@@ -99,47 +100,20 @@ uint32_t resolveSleepSeconds(const Config& cfg, const BoardState* state = nullpt
   return clampIntervalSeconds(cfg.intervalSeconds);
 }
 
-uint64_t utcTmToEpoch(const struct tm& tmUtc) {
-  int y = tmUtc.tm_year + 1900;
-  const int m = tmUtc.tm_mon + 1;
-  if (y < 1970) return 0;
-  y -= (m <= 2) ? 1 : 0;
-  const int era = (y >= 0 ? y : y - 399) / 400;
-  const unsigned yoe = static_cast<unsigned>(y - era * 400);
-  const unsigned doy =
-      (153u * static_cast<unsigned>(m + (m > 2 ? -3 : 9)) + 2u) / 5u + static_cast<unsigned>(tmUtc.tm_mday) - 1u;
-  const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
-  const long days = static_cast<long>(era) * 146097L + static_cast<long>(doe) - 719468L;
-  if (days < 0) return 0;
-  return static_cast<uint64_t>(days) * 86400ULL + static_cast<uint64_t>(tmUtc.tm_hour) * 3600ULL +
-         static_cast<uint64_t>(tmUtc.tm_min) * 60ULL + static_cast<uint64_t>(tmUtc.tm_sec);
-}
-
 void formatUtcTimestamp(char* buf, const size_t bufSize, uint64_t* outEpoch = nullptr) {
   if (outEpoch) *outEpoch = 0;
-  struct tm tmUtc{};
-  if (!halClock.isAvailable() || !halClock.localTime(tmUtc)) {
+  const uint64_t epochU64 = currentUtcEpoch();
+  if (epochU64 <= MIN_VALID_EPOCH) {
     std::snprintf(buf, bufSize, "-");
-    if (outEpoch) {
-      const time_t now = std::time(nullptr);
-      if (now > 1700000000) {
-        *outEpoch = static_cast<uint64_t>(now);
-      }
-    }
     return;
   }
+  const time_t epoch = static_cast<time_t>(epochU64);
+  struct tm tmUtc{};
+  gmtime_r(&epoch, &tmUtc);
   std::snprintf(buf, bufSize, "%04d-%02d-%02dT%02d:%02d:%02dZ", tmUtc.tm_year + 1900, tmUtc.tm_mon + 1, tmUtc.tm_mday,
                 tmUtc.tm_hour, tmUtc.tm_min, tmUtc.tm_sec);
   if (outEpoch) {
-    const uint64_t rtcEpoch = utcTmToEpoch(tmUtc);
-    if (rtcEpoch > 1700000000ULL) {
-      *outEpoch = rtcEpoch;
-    } else {
-      const time_t now = std::time(nullptr);
-      if (now > 1700000000) {
-        *outEpoch = static_cast<uint64_t>(now);
-      }
-    }
+    *outEpoch = epochU64;
   }
 }
 
@@ -708,8 +682,8 @@ bool syncBoardOverHttp(freeink::SecureHttpClient& http, const Config& cfg, const
   return true;
 }
 
-bool syncBoardFromServer(const WifiJoinFn joinWifi, WakeLogEntry& logEntry, char* reasonBuf, const size_t reasonBufSize,
-                         BoardState& outState, uint32_t& outSleepSeconds) {
+bool syncBoardFromServer(const WifiJoinFn joinWifi, const char* wakeCause, WakeLogEntry& logEntry, char* reasonBuf,
+                         const size_t reasonBufSize, BoardState& outState, uint32_t& outSleepSeconds) {
   const Config& cfg = getConfig();
   outSleepSeconds = resolveSleepSeconds(cfg);
 
@@ -766,8 +740,8 @@ bool syncBoardFromServer(const WifiJoinFn joinWifi, WakeLogEntry& logEntry, char
     return false;
   }
 
-  return syncBoardOverHttp(http, cfg, wifiRssi, "timer", /*forceRefresh=*/false, netDeadlineMs, shouldAbort, logEntry,
-                           reasonBuf, reasonBufSize, outState, *regions, outSleepSeconds);
+  return syncBoardOverHttp(http, cfg, wifiRssi, wakeCause ? wakeCause : "timer", /*forceRefresh=*/false, netDeadlineMs,
+                           shouldAbort, logEntry, reasonBuf, reasonBufSize, outState, *regions, outSleepSeconds);
 }
 
 InteractiveResultStatus mapSyncFailureToInteractive(const char* panelAction) {
@@ -1202,7 +1176,8 @@ void runTimerWake(HalGPIO& gpio, GfxRenderer& renderer, const PrepareDisplayFn p
     logEntry.wifiResult = "skip_low_bat";
     logEntry.panelAction = "skipped(low_bat)";
   } else {
-    syncOk = syncBoardFromServer(joinWifi, logEntry, reasonBuf, sizeof(reasonBuf), *newState, nextSleepSeconds);
+    syncOk =
+        syncBoardFromServer(joinWifi, "timer", logEntry, reasonBuf, sizeof(reasonBuf), *newState, nextSleepSeconds);
   }
 
   if (WiFi.getMode() != WIFI_MODE_NULL) {
@@ -1273,6 +1248,66 @@ uint64_t pendingTimerWakeUs() {
   rtcState.wakeInProgress = 0;
   rtcState.lastIntervalSeconds = sleepSeconds;
   return intervalSecondsToUs(sleepSeconds);
+}
+
+ManualSyncResult runManualSync() {
+  initRtcStateIfInvalid();
+  reloadConfig();
+  const Config& cfg = getConfig();
+
+  const unsigned long startMs = millis();
+  char ts[28];
+  formatUtcTimestamp(ts, sizeof(ts));
+
+  WakeLogEntry logEntry;
+  logEntry.timestamp = ts;
+  logEntry.wakeCause = "manual";
+  logEntry.powerSource = currentPowerSource(gpio);
+  logEntry.refreshMode = "none";
+
+  uint16_t bat = 0;
+  const bool batValid = powerManager.readBatteryPercentage(bat);
+  logEntry.batteryValid = batValid;
+  logEntry.batteryPercent = bat;
+  if (batValid && rtcState.lastBatteryPercent >= 0) {
+    logEntry.hasBatteryDrop = true;
+    logEntry.batteryDropPercent = static_cast<int>(rtcState.lastBatteryPercent) - static_cast<int>(bat);
+  }
+  if (batValid) {
+    rtcState.lastBatteryPercent = static_cast<int16_t>(bat);
+  }
+
+  ManualSyncResult result;
+  auto newState = makeUniqueNoThrow<BoardState>();
+  uint32_t nextSleepSeconds = resolveSleepSeconds(cfg);
+  char reasonBuf[40] = {};
+
+  if (!newState) {
+    LOG_ERR("DASH", "OOM: manual-sync BoardState (%zu bytes)", sizeof(BoardState));
+    logEntry.panelAction = "skipped(oom)";
+    std::snprintf(result.message, sizeof(result.message), "Sync failed: oom");
+  } else {
+    const bool syncOk = syncBoardFromServer(gInteractiveWifiJoiner, "manual", logEntry, reasonBuf, sizeof(reasonBuf),
+                                            *newState, nextSleepSeconds);
+
+    if (syncOk) {
+      setLastWakeCause("manual");
+      rtcState.lastIntervalSeconds = nextSleepSeconds;
+      logEntry.paintedPage = newState->showPage;
+      logEntry.refreshMode = "full";
+      logEntry.panelAction = "synced(manual)";
+      result.ok = true;
+      result.showPage = newState->showPage;
+    } else {
+      const char* reason = logEntry.panelAction ? logEntry.panelAction : "error";
+      std::snprintf(result.message, sizeof(result.message), "Sync failed: %s", reason);
+    }
+  }
+
+  logEntry.sleepSeconds = nextSleepSeconds;
+  logEntry.totalMs = millis() - startMs;
+  logCycleResult(logEntry, /*writeToSd=*/true);
+  return result;
 }
 
 }  // namespace dashboard

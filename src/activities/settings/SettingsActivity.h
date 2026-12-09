@@ -44,6 +44,7 @@ enum class SettingAction {
   DashboardOrientation,
   DashboardFullRefresh,
   OpenDashboard,
+  SyncDashboardNow,
   DashboardDiagnostics,
 #endif
   About,

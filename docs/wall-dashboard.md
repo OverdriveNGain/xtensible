@@ -11,7 +11,9 @@ Wall Dashboard Mode works together with the companion server repository [`Overdr
 ## Prerequisites
 
 1. Join and save at least one Wi-Fi network on the device (`Settings -> Connectivity -> Wi-Fi Networks`, stored in `/.crosspoint/wifi.json`).
-2. Create `/.crosspoint/dashboard.json` on the SD card (for example via USB Drive mode or an SD card reader).
+2. Configure `/.crosspoint/dashboard.json` either:
+   - **Over Wi-Fi (recommended):** Open File Transfer (`http://crosspoint.local/settings`) in a browser and fill in the **Wall Dashboard** card (or `POST /api/dashboard`). The board `token` is write-only over HTTP and never sent back by `GET /api/dashboard`.
+   - **Via SD card:** Create `/.crosspoint/dashboard.json` directly on the SD card (for example via USB Drive mode or an SD card reader).
 
 ## Configuration (`/.crosspoint/dashboard.json`)
 
@@ -39,6 +41,7 @@ Wall Dashboard Mode works together with the companion server repository [`Overdr
 | `orientation` | `Dashboard Orientation` | `"auto"`, `"portrait"`, `"landscape"` | `"auto"` | `"auto"` follows `meta.orientation` from the server; `"portrait"` or `"landscape"` appends `?orientation=<value>` to requests. |
 | `fullRefreshEvery` | `Dashboard Full Refresh` | number (`1`..`50`; UI cycles `1, 4, 8, 12, 16, 20`) | `8` | Runs a `FULL_REFRESH` every N interactive page flips to clear e-ink ghosting; timer wakes and initial opens always perform a `FULL_REFRESH`. |
 | — | `Open Wall Dashboard` | action | — | Opens `DashboardActivity` immediately from cached pages. |
+| — | `Sync Wall Dashboard Now` | action | — | Connects to saved Wi-Fi, downloads updated pages into `/board/`, logs `wake=manual`, and opens the dashboard without sleeping. |
 | — | `Dashboard Diagnostics` | action | — | Opens the read-only `DashboardDiagnosticsActivity` screen (no network needed). |
 
 `/.crosspoint/dashboard.json` is listed in `protectedpaths::SENSITIVE_FILES` so the web file manager and SD plugins cannot read or overwrite your `token`.
@@ -85,14 +88,14 @@ Wall Dashboard Mode works together with the companion server repository [`Overdr
   - **Hit-box precedence**: Interactive hit-boxes are checked before left/right-third page turns; swipes and side buttons always flip pages. If Wi-Fi or the server is unreachable, the cached pages stay intact and an error dialog offers `Retry` or `OK`.
 - **Physical buttons**: Previous / Next side keys (`PageBack` / `PageForward`, plus `Left` / `Right` in simulator) perform the same wrapped page turn.
 - **Page indicator**: Rendered at display time in the bottom `24 px` strip (`n/total` plus filled/hollow dots, black ink on a solid white strip) at the bottom edge of whichever canvas (`480x800` or `800x480`) is delivered.
-- **Diagnostics screen**: Reachable offline from the dashboard by **triple-tapping** or **long-pressing** the bottom 24 px indicator bar, or via `Settings -> System -> Dashboard Diagnostics`. Displays last wake cause, last sync time, orientation, current page and full-refresh cadence, battery percent and power source, Wi-Fi RSSI, free SD space, per-page ETags, and the last 5 lines of `wake.log`.
+- **Diagnostics screen**: Reachable offline from the dashboard by **triple-tapping** or **long-pressing** the bottom 24 px indicator bar, or via `Settings -> System -> Dashboard Diagnostics`. Displays last wake cause, last sync time, a snapshot `Next sync in:` estimate (captured on screen entry), orientation, current page and full-refresh cadence, battery percent and power source, Wi-Fi RSSI, free SD space, per-page ETags, and the last 5 lines of `wake.log`.
 - **Session persistence**: When sleeping from `DashboardActivity` (idle timeout or Power button), `SleepActivity` is skipped so the dashboard image remains on screen. Next timer wake restores `showPage`.
 
 ## Fail-Closed & Recovery Steps
 
 - **Image contract**: Expects uncompressed 1-bit `480x800` (portrait) or `800x480` (landscape) BMPs (`biPlanes == 1`, `biBitCount == 1`, `biCompression == 0`, valid palette before pixels, `<= 128 KB`).
 - **Fail closed (no stack traces, no blank panel)**: Network errors, timeouts, `401`, non-`200`/`304`, short reads, full SD card writes, or corrupt/missing BMPs leave cached `/board/` files and the current panel image untouched and immediately return to deep sleep with the wake timer re-armed.
-- **Token rotated (`401`)**: The device logs `http=401 panel=skipped(401)` and sleeps safely without crashing or blanking the panel. Update `"token"` in `/.crosspoint/dashboard.json` on the SD card to match the server's new token; the next wake recovers automatically.
+- **Token rotated (`401`)**: The device logs `http=401 panel=skipped(401)` and sleeps safely without crashing or blanking the panel. Update the **Board Token** in the Web UI (`Settings -> Wall Dashboard`) or `"token"` in `/.crosspoint/dashboard.json` on the SD card to match the server's new token; the next wake recovers automatically.
 - **Corrupt or missing page file**: `hasValidCachedPage` detects missing/corrupt BMPs before `If-None-Match` is sent, forcing a clean re-download into `.part` before replacing `/board/page-{n}.bmp`.
 - **SD card full**: Short writes to `.part` fail cleanly, remove the partial file, leave existing cached pages intact, log `skipped(sd)`, and go back to sleep.
 - **Crash-loop guard**: If a timer wake ever reboots mid-cycle (`rtcState.wakeInProgress != 0`), the next wake clears the latch, logs `skipped(boot_loop_guard)` or `skipped(crash_recovery)`, and falls through safely.

@@ -74,6 +74,17 @@ uint64_t prepareForNormalDeepSleep(const HalPowerManager& pm);
 // for rejected power-button wakes that immediately return to deep sleep.
 uint64_t pendingTimerWakeUs();
 
+struct ManualSyncResult {
+  bool ok = false;
+  uint8_t showPage = 0;
+  char message[64] = {};
+};
+
+// Triggers an on-demand sync from Settings -> System -> Sync Wall Dashboard Now.
+// Connects to saved Wi-Fi, downloads changed pages into /board/, logs one
+// wake=manual line to wake.log, and tears down Wi-Fi without entering deep sleep.
+ManualSyncResult runManualSync();
+
 }  // namespace dashboard
 
 #endif  // CROSSPOINT_DASHBOARD_ENABLED

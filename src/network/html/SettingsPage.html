@@ -52,6 +52,7 @@
 
   <div id="wifi-container"></div>
   <div id="opds-container"></div>
+  <div id="dashboard-container"></div>
 
   </main>
 <!--#include file="shared/Footer.html.inc" -->
@@ -690,6 +691,131 @@
     }
   }
 
+  // --- Wall Dashboard Config (X4 Pro) ---
+  let dashboardConfig = null;
+
+  function renderDashboardSection(cfg, loadFailed) {
+    const container = document.getElementById('dashboard-container');
+    let html = '<div class="card"><h2>Wall Dashboard</h2>';
+
+    if (loadFailed) {
+      html += '<p style="color:var(--danger-color);text-align:center;">Failed to load Wall Dashboard settings</p></div>';
+      container.innerHTML = html;
+      return;
+    }
+
+    const enabledChecked = cfg.enabled ? 'checked' : '';
+    const orientation = cfg.orientation || 'auto';
+    const interval = Number.isFinite(cfg.intervalSeconds) ? cfg.intervalSeconds : 10800;
+    const minBattery = Number.isFinite(cfg.minBatteryPercent) ? cfg.minBatteryPercent : 20;
+    const fullRefresh = Number.isFinite(cfg.fullRefreshEvery) ? cfg.fullRefreshEvery : 8;
+    const tokenClearBtn = cfg.hasToken
+      ? ' <button class="btn-small btn-delete" type="button" onclick="clearDashboardToken()">Clear</button>'
+      : '';
+
+    html += '<div class="item-box" id="dashboard-box" oninput="enableItemSave(this)" onchange="enableItemSave(this)">' +
+      '<div class="setting-row">' +
+        '<label class="setting-name" for="dash-enabled">Enabled</label>' +
+        '<span class="setting-control"><label class="toggle-switch">' +
+          '<input type="checkbox" id="dash-enabled" ' + enabledChecked + '>' +
+          '<span class="toggle-slider"></span></label></span>' +
+      '</div>' +
+      '<div class="setting-row">' +
+        '<label class="setting-name" for="dash-url">Base URL</label>' +
+        '<span class="setting-control"><input type="text" id="dash-url" value="' + escapeHtml(cfg.baseUrl || '') + '" placeholder="https://host/board"></span>' +
+      '</div>' +
+      '<div class="setting-row">' +
+        '<label class="setting-name" for="dash-token">Board Token</label>' +
+        '<span class="setting-control"><input type="password" id="dash-token" placeholder="' + (cfg.hasToken ? '(unchanged)' : '') + '"' +
+          ' oninput="this.dataset.changed=\'true\'">' + tokenClearBtn + '</span>' +
+      '</div>' +
+      '<div class="setting-row">' +
+        '<label class="setting-name" for="dash-interval">Wake Interval (seconds)</label>' +
+        '<span class="setting-control"><input type="number" id="dash-interval" value="' + interval + '" min="900" max="86400" step="60"></span>' +
+      '</div>' +
+      '<div class="setting-row">' +
+        '<label class="setting-name" for="dash-min-battery">Min Battery (%)</label>' +
+        '<span class="setting-control"><input type="number" id="dash-min-battery" value="' + minBattery + '" min="20" max="50" step="1"></span>' +
+      '</div>' +
+      '<div class="setting-row">' +
+        '<label class="setting-name" for="dash-orientation">Orientation</label>' +
+        '<span class="setting-control"><select id="dash-orientation">' +
+          '<option value="auto"' + (orientation === 'auto' ? ' selected' : '') + '>auto</option>' +
+          '<option value="portrait"' + (orientation === 'portrait' ? ' selected' : '') + '>portrait</option>' +
+          '<option value="landscape"' + (orientation === 'landscape' ? ' selected' : '') + '>landscape</option>' +
+        '</select></span>' +
+      '</div>' +
+      '<div class="setting-row">' +
+        '<label class="setting-name" for="dash-full-refresh">Full Refresh Every (flips)</label>' +
+        '<span class="setting-control"><input type="number" id="dash-full-refresh" value="' + fullRefresh + '" min="1" max="50" step="1"></span>' +
+      '</div>' +
+      '<div class="item-actions">' +
+        '<button class="btn-small btn-save-server" onclick="saveDashboardConfig()" disabled>Save</button>' +
+      '</div>' +
+    '</div></div>';
+
+    container.innerHTML = html;
+  }
+
+  function clearDashboardToken() {
+    const el = document.getElementById('dash-token');
+    const box = document.getElementById('dashboard-box');
+    if (!el || !box) return;
+    el.value = '';
+    el.placeholder = '';
+    el.dataset.changed = 'true';
+    enableItemSave(box);
+  }
+
+  async function loadDashboardConfig() {
+    try {
+      const resp = await fetch('/api/dashboard');
+      if (resp.status === 404) return;
+      if (!resp.ok) throw new Error('Failed to load');
+      dashboardConfig = await resp.json();
+      renderDashboardSection(dashboardConfig, false);
+    } catch (e) {
+      console.error('Dashboard load error:', e);
+      renderDashboardSection(null, true);
+    }
+  }
+
+  async function saveDashboardConfig() {
+    const intervalSeconds = parseInt(document.getElementById('dash-interval').value, 10);
+    const minBatteryPercent = parseInt(document.getElementById('dash-min-battery').value, 10);
+    const fullRefreshEvery = parseInt(document.getElementById('dash-full-refresh').value, 10);
+    if (!Number.isFinite(intervalSeconds) || !Number.isFinite(minBatteryPercent) || !Number.isFinite(fullRefreshEvery)) {
+      showWebToast('Please enter valid numeric values.', true);
+      return;
+    }
+
+    const data = {
+      enabled: document.getElementById('dash-enabled').checked,
+      baseUrl: document.getElementById('dash-url').value.trim(),
+      intervalSeconds: intervalSeconds,
+      minBatteryPercent: minBatteryPercent,
+      orientation: document.getElementById('dash-orientation').value,
+      fullRefreshEvery: fullRefreshEvery
+    };
+    const tokenEl = document.getElementById('dash-token');
+    if (tokenEl && tokenEl.dataset.changed === 'true') {
+      data.token = tokenEl.value;
+    }
+
+    try {
+      const resp = await fetch('/api/dashboard', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(data)
+      });
+      if (!resp.ok) throw new Error(await resp.text());
+      showWebToast('Wall Dashboard settings saved!', false);
+      await loadDashboardConfig();
+    } catch (e) {
+      showWebToast('Error: ' + e.message, true);
+    }
+  }
+
   // Sequential, not concurrent: the device's web server handles one client
   // connection at a time, and simultaneous fetches on page load can
   // stall long enough inside a single response to trip the firmware watchdog.
@@ -697,6 +823,7 @@
     await loadSettings();
     await loadWifiNetworks();
     await loadOpdsServers();
+    await loadDashboardConfig();
   })();
 </script>
 </body>

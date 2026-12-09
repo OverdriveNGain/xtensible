@@ -2,6 +2,7 @@
 
 #if CROSSPOINT_DASHBOARD_UI_ENABLED
 
+#include <HalClock.h>
 #include <HalStorage.h>
 #include <Logging.h>
 #include <Memory.h>
@@ -11,7 +12,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
+#include <utility>
 
 namespace dashboard {
 namespace {
@@ -128,14 +131,19 @@ struct ConfigParseCtx {
 };
 
 bool loadConfigFromDisk(Config& out) {
-  out = Config{};
+  if (!Storage.exists(CONFIG_PATH)) {
+    out = Config{};
+    return false;
+  }
+
   std::string raw;
   if (!Storage.readFileToString("DASH", CONFIG_PATH, MAX_CONFIG_FILE_BYTES, raw)) {
     return false;
   }
 
+  Config parsed;
   ConfigParseCtx ctx;
-  ctx.cfg = &out;
+  ctx.cfg = &parsed;
 
   const JsonCallbacks cb{
       &ctx,
@@ -204,9 +212,9 @@ bool loadConfigFromDisk(Config& out) {
   parser->feed(raw.data(), raw.size());
   if (parser->hasError() || ctx.objectDepth != 0 || ctx.arrayDepth != 0) {
     LOG_ERR("DASH", "Failed to parse %s", CONFIG_PATH);
-    out = Config{};
     return false;
   }
+  out = std::move(parsed);
   return true;
 }
 
@@ -705,6 +713,21 @@ void setLastWakeCause(const char* cause) {
 }
 
 const char* getLastWakeCause() { return gLastWakeCause; }
+
+uint64_t currentUtcEpoch() {
+  struct tm tmLocal{};
+  if (halClock.isAvailable() && halClock.localTime(tmLocal)) {
+    const time_t rtcEpoch = std::mktime(&tmLocal);
+    if (rtcEpoch > 0 && static_cast<uint64_t>(rtcEpoch) > MIN_VALID_EPOCH) {
+      return static_cast<uint64_t>(rtcEpoch);
+    }
+  }
+  const time_t sysNow = std::time(nullptr);
+  if (sysNow > 0 && static_cast<uint64_t>(sysNow) > MIN_VALID_EPOCH) {
+    return static_cast<uint64_t>(sysNow);
+  }
+  return 0ULL;
+}
 
 }  // namespace dashboard
 

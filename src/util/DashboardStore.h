@@ -42,6 +42,7 @@ bool hasValidCachedPage(uint8_t pageNum, Orientation expectedOrientation = Orien
 std::vector<std::string> readWakeLogTail(size_t maxLines);
 void setLastWakeCause(const char* cause);
 const char* getLastWakeCause();
+uint64_t currentUtcEpoch();
 
 }  // namespace dashboard
 

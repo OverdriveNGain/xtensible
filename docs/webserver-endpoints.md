@@ -98,7 +98,7 @@ Hidden dotfiles are omitted unless the device setting `showHiddenFiles` is
 enabled. `System Volume Information` and `XTCache` are always hidden/protected.
 
 The saved-credential stores (`/.crosspoint/wifi.json`, `opds.json`,
-`koreader.json`) can never be downloaded, uploaded, renamed, moved, deleted or
+`koreader.json`, `dashboard.json`) can never be downloaded, uploaded, renamed, moved, deleted or
 written by a plugin over the network, however the path is spelled.
 
 ### `GET /download`
@@ -463,6 +463,49 @@ curl -X POST \
   -H "Content-Type: application/json" \
   -d '{"index":0}' \
   http://crosspoint.local/api/wifi/delete
+```
+
+## Wall Dashboard API (X4 Pro)
+
+Available only on X4 Pro builds (`CROSSPOINT_DASHBOARD_UI_ENABLED`); other
+device builds return `404`. The board `token` is stored in
+`/.crosspoint/dashboard.json` and is write-only over HTTP.
+
+### `GET /api/dashboard`
+
+Returns the current Wall Dashboard configuration. The `token` is never returned;
+`hasToken` indicates whether one is set.
+
+```bash
+curl http://crosspoint.local/api/dashboard
+```
+
+Response:
+
+```json
+{
+  "enabled": true,
+  "baseUrl": "https://dashboard.example.com/board",
+  "hasToken": true,
+  "intervalSeconds": 10800,
+  "minBatteryPercent": 20,
+  "orientation": "auto",
+  "fullRefreshEvery": 8
+}
+```
+
+### `POST /api/dashboard`
+
+Updates Wall Dashboard configuration fields in `/.crosspoint/dashboard.json`.
+All fields are optional; omitted fields preserve their existing values (so
+omitting `token` keeps the saved token, while sending `"token": ""` clears it).
+`baseUrl` must start with `http://` or `https://` when non-empty.
+
+```bash
+curl -X POST \
+  -H "Content-Type: application/json" \
+  -d '{"enabled":true,"baseUrl":"https://dashboard.example.com/board","token":"secret"}' \
+  http://crosspoint.local/api/dashboard
 ```
 
 ## WebSocket Upload

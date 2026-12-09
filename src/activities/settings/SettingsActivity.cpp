@@ -108,7 +108,7 @@ bool belongsToControlsGroup(const SettingInfo& setting, ControlsGroup group) {
 
 // Device-only action rows added per section, beyond the shared list.
 #if CROSSPOINT_DASHBOARD_UI_ENABLED
-constexpr size_t EXTRA_ROWS_PER_SECTION = 11;
+constexpr size_t EXTRA_ROWS_PER_SECTION = 12;
 
 dashboard::Orientation nextOrientationChoice(const dashboard::Orientation cur) {
   switch (cur) {
@@ -252,6 +252,7 @@ void SettingsActivity::rebuildSettings() {
   addAction(SettingsSection::General, StrId::STR_NONE_OPT, SettingAction::DashboardOrientation);
   addAction(SettingsSection::General, StrId::STR_NONE_OPT, SettingAction::DashboardFullRefresh);
   addAction(SettingsSection::General, StrId::STR_NONE_OPT, SettingAction::OpenDashboard);
+  addAction(SettingsSection::General, StrId::STR_NONE_OPT, SettingAction::SyncDashboardNow);
   addAction(SettingsSection::General, StrId::STR_NONE_OPT, SettingAction::DashboardDiagnostics);
 #endif
   addAction(SettingsSection::General, StrId::STR_ABOUT, SettingAction::About);
@@ -293,6 +294,8 @@ void SettingsActivity::rebuildRowItems() {
       item.label = "Dashboard Full Refresh";
     } else if (settings[i].action == SettingAction::OpenDashboard) {
       item.label = "Open Wall Dashboard";
+    } else if (settings[i].action == SettingAction::SyncDashboardNow) {
+      item.label = "Sync Wall Dashboard Now";
     } else if (settings[i].action == SettingAction::DashboardDiagnostics) {
       item.label = "Dashboard Diagnostics";
     }
@@ -627,6 +630,35 @@ void SettingsActivity::toggleSelectedSetting() {
       case SettingAction::OpenDashboard:
         activityManager.goToDashboard(0);
         return;
+      case SettingAction::SyncDashboardNow: {
+#if CROSSPOINT_DASHBOARD_ENABLED
+        {
+          RenderLock lock;
+          GUI.drawPopup(renderer, "Syncing dashboard...");
+        }
+        const dashboard::ManualSyncResult result = dashboard::runManualSync();
+        if (result.ok) {
+          activityManager.goToDashboard(result.showPage);
+          return;
+        }
+        requestUpdateAndWait();
+        {
+          RenderLock lock;
+          GUI.drawPopup(renderer, result.message[0] != '\0' ? result.message : "Dashboard sync failed");
+        }
+        delay(1500);
+        requestUpdate();
+        return;
+#else
+        {
+          RenderLock lock;
+          GUI.drawPopup(renderer, "Sync unavailable in simulator");
+        }
+        delay(1000);
+        requestUpdate();
+        return;
+#endif
+      }
       case SettingAction::DashboardDiagnostics:
         if (auto activity = makeUniqueNoThrow<DashboardDiagnosticsActivity>(renderer, mappedInput, 0)) {
           startActivityForResult(std::move(activity), nullptr);
@@ -769,7 +801,8 @@ void SettingsActivity::buildScreen(UiScreen& screen) {
       rowItems_[i].value = rowValues_[i].c_str();
       continue;
     }
-    if (setting.action == SettingAction::OpenDashboard || setting.action == SettingAction::DashboardDiagnostics) {
+    if (setting.action == SettingAction::OpenDashboard || setting.action == SettingAction::SyncDashboardNow ||
+        setting.action == SettingAction::DashboardDiagnostics) {
       rowValues_[i].clear();
       rowItems_[i].value = nullptr;
       continue;
