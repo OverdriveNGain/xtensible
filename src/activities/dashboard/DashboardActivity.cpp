@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <ctime>
 
 #include "DashboardDiagnosticsActivity.h"
 #include "components/UITheme.h"
@@ -46,7 +47,25 @@ int pickLargestIndicatorFont(const GfxRenderer& renderer, const int maxHeightPx)
   return bestFont;
 }
 
-void renderPageIndicator(const GfxRenderer& renderer, const uint8_t currentPage, const uint8_t pageCount) {
+void formatUpdatedLabel(const dashboard::BoardState& state, char* buf, const size_t size) {
+  if (!buf || size == 0u) return;
+  if (state.lastSyncEpoch <= dashboard::MIN_VALID_EPOCH) {
+    std::snprintf(buf, size, "Updated --");
+    return;
+  }
+  const time_t epoch = static_cast<time_t>(state.lastSyncEpoch);
+  struct tm local{};
+  if (!localtime_r(&epoch, &local)) {
+    std::snprintf(buf, size, "Updated --");
+    return;
+  }
+  int hour = local.tm_hour % 12;
+  if (hour == 0) hour = 12;
+  const char* ampm = (local.tm_hour < 12) ? "AM" : "PM";
+  std::snprintf(buf, size, "Updated %d:%02d %s", hour, local.tm_min, ampm);
+}
+
+void renderPageIndicator(const GfxRenderer& renderer, const dashboard::BoardState& state, const uint8_t currentPage) {
   const int screenW = renderer.getScreenWidth();
   const int screenH = renderer.getScreenHeight();
   const int bandY = screenH - dashboard::INDICATOR_BAR_HEIGHT;
@@ -69,46 +88,64 @@ void renderPageIndicator(const GfxRenderer& renderer, const uint8_t currentPage,
   const int availH = std::max(10, contentBottom - contentTop);
   const int fontId = pickLargestIndicatorFont(renderer, availH);
   const int lineH = std::max(1, renderer.getLineHeight(fontId));
-
-  char label[24];
-  std::snprintf(label, sizeof(label), "%u/%u", static_cast<unsigned>(currentPage), static_cast<unsigned>(pageCount));
-  const int textW = renderer.getTextWidth(fontId, label);
   const int textY = contentTop + std::max(0, (availH - lineH) / 2);
 
+  // Page position within the ordered swipe ring (a tap-only page borrows the
+  // Spending position so the bar never jumps to a nonsensical number).
+  const uint8_t pageCount = dashboard::swipeRingCount(state);
+  uint8_t position = dashboard::swipePosition(state, currentPage);
+  if (position == 0u) {
+    position = dashboard::swipePosition(state, dashboard::PAGE_SPENDING);
+    if (position == 0u) position = (pageCount > 0u) ? 1u : 0u;
+  }
+
+  char label[24];
+  std::snprintf(label, sizeof(label), "%u/%u", static_cast<unsigned>(position), static_cast<unsigned>(pageCount));
+
+  char updated[32];
+  formatUpdatedLabel(state, updated, sizeof(updated));
+  const int updatedW = renderer.getTextWidth(fontId, updated);
+  const int updatedX = screenW - rightInset - updatedW;
+
+  // Left cluster: page number then dots, both flush to the left edge.
+  const int leftX = leftInset;
+  const int leftAvailW = std::max(40, updatedX - leftX - 14);
+  const int textW = renderer.getTextWidth(fontId, label);
   const int total = static_cast<int>(pageCount);
-  const int availW = std::max(40, screenW - leftInset - rightInset - 8);
   int dotSize = std::max(INDICATOR_DOT_MIN_PX, std::min(INDICATOR_DOT_MAX_PX, availH - 6));
   int dotGap = INDICATOR_DOT_GAP_PX;
   int dotsW = (total > 0) ? (total * dotSize + (total - 1) * dotGap) : 0;
   const int gapBetween = (total > 0) ? INDICATOR_TEXT_DOTS_GAP_PX : 0;
 
-  while (total > 0 && textW + gapBetween + dotsW > availW && dotGap > 3) {
+  while (total > 0 && textW + gapBetween + dotsW > leftAvailW && dotGap > 3) {
     --dotGap;
     dotsW = total * dotSize + (total - 1) * dotGap;
   }
-  while (total > 0 && textW + gapBetween + dotsW > availW && dotSize > INDICATOR_DOT_MIN_PX) {
+  while (total > 0 && textW + gapBetween + dotsW > leftAvailW && dotSize > INDICATOR_DOT_MIN_PX) {
     --dotSize;
     dotsW = total * dotSize + (total - 1) * dotGap;
   }
+  // If the dots still cannot fit beside the number, drop them; the number and
+  // the update time are the information that must survive.
+  const bool drawDots = total > 0 && textW + gapBetween + dotsW <= leftAvailW;
 
-  const int clusterW = textW + gapBetween + dotsW;
-  const int clusterX = leftInset + std::max(0, ((screenW - leftInset - rightInset) - clusterW) / 2);
+  renderer.drawText(fontId, leftX, textY, label, true);
 
-  renderer.drawText(fontId, clusterX, textY, label, true);
-
-  if (total > 0) {
-    const int dotStartX = clusterX + textW + gapBetween;
+  if (drawDots) {
+    const int dotStartX = leftX + textW + gapBetween;
     const int dotY = contentTop + std::max(0, (availH - dotSize) / 2);
     const int radius = dotSize / 2;
     for (int i = 0; i < total; ++i) {
       const int dotX = dotStartX + i * (dotSize + dotGap);
-      if ((i + 1) == static_cast<int>(currentPage)) {
+      if ((i + 1) == static_cast<int>(position)) {
         renderer.fillRoundedRect(dotX, dotY, dotSize, dotSize, radius, Color::Black);
       } else {
         renderer.drawRoundedRect(dotX, dotY, dotSize, dotSize, 1, radius, true);
       }
     }
   }
+
+  renderer.drawText(fontId, updatedX, textY, updated, true);
 }
 
 }  // namespace
@@ -142,7 +179,6 @@ void DashboardActivity::onEnter() {
   pendingReminderId = 0;
   pendingOccurrenceId = 0;
   pendingLabel.clear();
-  pendingNavTarget.clear();
   nextRefreshMode = HalDisplay::FULL_REFRESH;
   requestUpdate();
 }
@@ -157,7 +193,6 @@ void DashboardActivity::onExit() {
   pendingReminderId = 0;
   pendingOccurrenceId = 0;
   pendingLabel.clear();
-  pendingNavTarget.clear();
   // Always restore Portrait so Home, Settings, and Diagnostics render normally.
   renderer.setOrientation(GfxRenderer::Portrait);
   Activity::onExit();
@@ -250,9 +285,7 @@ void DashboardActivity::executePendingOp() {
 #if CROSSPOINT_DASHBOARD_ENABLED
   {
     RenderLock lock;
-    statusOverlay = (op == PendingOp::Refresh)    ? "Refreshing..."
-                    : (op == PendingOp::Navigate) ? "Opening..."
-                                                  : "Marking done...";
+    statusOverlay = (op == PendingOp::Refresh) ? "Refreshing..." : "Marking done...";
   }
   requestUpdateAndWait();
 
@@ -263,8 +296,6 @@ void DashboardActivity::executePendingOp() {
     res.status = dashboard::InteractiveResultStatus::Oom;
   } else if (op == PendingOp::Refresh) {
     res = dashboard::runInteractiveRefresh(*nextState, *nextRegions);
-  } else if (op == PendingOp::Navigate) {
-    res = dashboard::runInteractiveNavigate(pendingNavTarget, *nextState, *nextRegions);
   } else {
     res = dashboard::runInteractiveCompleteReminder(pendingReminderId, pendingOccurrenceId, *nextState, *nextRegions);
   }
@@ -281,10 +312,8 @@ void DashboardActivity::executePendingOp() {
       boardRegions = std::move(*nextRegions);
       const uint8_t displayCount = dashboard::displayPageCount(boardState);
       if (displayCount > 0u) {
-        // A navigate tap is resolved server-side: follow show_page instead of
-        // keeping the page we were on.
-        const uint8_t target = (op == PendingOp::Navigate) ? boardState.showPage : currentPage;
-        currentPage = dashboard::clampPage(target > 0u ? target : boardState.showPage, displayCount);
+        // Refresh / reminder-done keep the page the user was looking at.
+        currentPage = dashboard::clampPage(currentPage > 0u ? currentPage : boardState.showPage, displayCount);
       } else {
         currentPage = 0u;
       }
@@ -351,13 +380,25 @@ void DashboardActivity::loop() {
     return;
   }
 
+  // Turn within the ordered ring. A page outside the ring (the tap-only
+  // transactions timeline) returns to Spending on any turn instead of jumping
+  // to the first ring page.
+  const auto turnPage = [this](const bool forward) {
+    if (dashboard::swipePosition(boardState, currentPage) == 0u) {
+      selectPage(dashboard::PAGE_SPENDING);
+      return;
+    }
+    selectPage(forward ? dashboard::nextSwipePage(boardState, currentPage)
+                       : dashboard::prevSwipePage(boardState, currentPage));
+  };
+
   const auto swipe = mappedInput.wasSwipe();
   if (swipe == MappedInputManager::SwipeDir::Left) {
-    selectPage(dashboard::nextPage(currentPage, boardState.pageCount));
+    turnPage(true);
     return;
   }
   if (swipe == MappedInputManager::SwipeDir::Right) {
-    selectPage(dashboard::prevPage(currentPage, boardState.pageCount));
+    turnPage(false);
     return;
   }
 
@@ -400,31 +441,35 @@ void DashboardActivity::loop() {
         } else if (hit->action == dashboard::RegionAction::ReminderDone) {
           showConfirmReminder(*hit);
         } else if (hit->action == dashboard::RegionAction::Navigate) {
-          pendingNavTarget = hit->pageTarget;
-          pendingOp = PendingOp::Navigate;
+          // Both targets are already cached with the Spending page, so this is
+          // a local page change: no POST and no meta fetch.
+          const uint8_t target = dashboard::navigationTargetPage(hit->pageTarget);
+          if (target >= 1u && target <= dashboard::displayPageCount(boardState)) {
+            selectPage(target);
+          }
         }
         return;
       }
     }
 
     if (tapX < screenW / 3) {
-      selectPage(dashboard::prevPage(currentPage, boardState.pageCount));
+      turnPage(false);
       return;
     }
     if (tapX >= (screenW * 2) / 3) {
-      selectPage(dashboard::nextPage(currentPage, boardState.pageCount));
+      turnPage(true);
       return;
     }
   }
 
   if (mappedInput.wasReleased(MappedInputManager::Button::PageForward) ||
       mappedInput.wasReleased(MappedInputManager::Button::Right)) {
-    selectPage(dashboard::nextPage(currentPage, boardState.pageCount));
+    turnPage(true);
     return;
   }
   if (mappedInput.wasReleased(MappedInputManager::Button::PageBack) ||
       mappedInput.wasReleased(MappedInputManager::Button::Left)) {
-    selectPage(dashboard::prevPage(currentPage, boardState.pageCount));
+    turnPage(false);
     return;
   }
 }
@@ -510,7 +555,7 @@ bool composePageToRenderer(GfxRenderer& renderer, const dashboard::BoardState& b
     renderer.drawCenteredText(UI_10_FONT_ID, screenH / 2 + 12, "Hold Home to exit", true);
   }
 
-  renderPageIndicator(renderer, currentPage, displayCount);
+  renderPageIndicator(renderer, boardState, currentPage);
   return paintedBmp;
 }
 

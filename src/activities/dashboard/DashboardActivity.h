@@ -32,7 +32,6 @@ class DashboardActivity final : public Activity {
     None = 0,
     Refresh = 1,
     CompleteReminder = 2,
-    Navigate = 3,
   };
 
   uint8_t initialPage = 0;
@@ -49,7 +48,6 @@ class DashboardActivity final : public Activity {
   int32_t pendingReminderId = 0;
   int32_t pendingOccurrenceId = 0;
   std::string pendingLabel;
-  std::string pendingNavTarget;
 
   void selectPage(uint8_t page);
   void openDiagnostics();

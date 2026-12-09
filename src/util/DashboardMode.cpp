@@ -233,12 +233,14 @@ struct ScopedWifiTeardown {
 };
 
 struct MetaInfo {
-  uint8_t pageCount = 0;  // scheduled pages: the swipe range
+  uint8_t pageCount = 0;  // ordered swipe ring length
   uint8_t pageTotal = 0;  // all pages listed in meta, including tap-only ones
   uint8_t showPage = 1;
   uint32_t nextWakeSeconds = 0;
   Orientation orientation = Orientation::Portrait;
   std::string nextPageAt;
+  std::array<uint8_t, MAX_PAGES> swipePages{};
+  uint8_t swipeCount = 0;
   std::array<std::string, MAX_PAGES> inlineEtags;
   std::array<std::string, MAX_PAGES> titles;
   BoardRegions regions;
@@ -299,9 +301,9 @@ bool parseMetaPayload(const std::string& body, MetaInfo& out) {
   }
 
   const JsonArrayConst pages = doc["pages"].as<JsonArrayConst>();
+  std::array<bool, MAX_PAGES> scheduled{true, true, true, true, true, true, true, true,
+                                        true, true, true, true, true, true, true, true};
   if (!pages.isNull()) {
-    std::array<bool, MAX_PAGES> scheduled{true, true, true, true, true, true, true, true,
-                                          true, true, true, true, true, true, true, true};
     size_t idx = 0;
     for (const JsonVariantConst entry : pages) {
       if (idx >= MAX_PAGES) break;
@@ -315,7 +317,7 @@ bool parseMetaPayload(const std::string& body, MetaInfo& out) {
         if (rawTitle && rawTitle[0] != '\0') {
           out.titles[idx] = sanitizeHeaderValue(rawTitle, 64u);
         }
-        // scheduled:false marks a tap-only page (the transactions detail page).
+        // scheduled:false marks a tap-only page (the transactions page).
         // Absent means scheduled, so older servers keep every page swipeable.
         if (obj["scheduled"].is<bool>()) {
           scheduled[idx] = obj["scheduled"].as<bool>();
@@ -325,7 +327,6 @@ bool parseMetaPayload(const std::string& body, MetaInfo& out) {
       ++idx;
     }
     out.pageTotal = static_cast<uint8_t>(idx);
-    out.pageCount = countScheduledPages(scheduled, out.pageTotal);
   } else {
     int count = 0;
     if (doc["page_count"].is<int>()) {
@@ -335,11 +336,50 @@ bool parseMetaPayload(const std::string& body, MetaInfo& out) {
     }
     if (count > 0) {
       out.pageTotal = (count > static_cast<int>(MAX_PAGES)) ? MAX_PAGES : static_cast<uint8_t>(count);
-      out.pageCount = out.pageTotal;
     }
   }
 
-  if (out.pageCount == 0u || out.pageTotal == 0u) {
+  if (out.pageTotal == 0u) {
+    return false;
+  }
+
+  // The ordered ring is preferred: the evening order is not derivable from a
+  // page count. Fall back to the scheduled pages (older servers) only when the
+  // field is absent, and to 1..pageTotal when a server sends no flags.
+  const JsonArrayConst swipe = doc["swipe_pages"].as<JsonArrayConst>();
+  if (!swipe.isNull()) {
+    for (const JsonVariantConst entry : swipe) {
+      if (out.swipeCount >= MAX_PAGES) break;
+      if (!entry.is<int>()) continue;
+      const int raw = entry.as<int>();
+      if (raw < 1 || raw > static_cast<int>(out.pageTotal)) continue;
+      const uint8_t page = static_cast<uint8_t>(raw);
+      bool duplicate = false;
+      for (uint8_t i = 0; i < out.swipeCount; ++i) {
+        if (out.swipePages[i] == page) {
+          duplicate = true;
+          break;
+        }
+      }
+      if (!duplicate) out.swipePages[out.swipeCount++] = page;
+    }
+  }
+  if (out.swipeCount == 0u) {
+    for (uint8_t i = 0; i < out.pageTotal; ++i) {
+      if (!scheduled[i]) continue;
+      if (out.swipeCount >= MAX_PAGES) break;
+      out.swipePages[out.swipeCount++] = static_cast<uint8_t>(i + 1u);
+    }
+    if (out.swipeCount == 0u) {
+      for (uint8_t i = 0; i < out.pageTotal; ++i) {
+        if (out.swipeCount >= MAX_PAGES) break;
+        out.swipePages[out.swipeCount++] = static_cast<uint8_t>(i + 1u);
+      }
+    }
+  }
+  out.pageCount = out.swipeCount;
+
+  if (out.pageCount == 0u) {
     return false;
   }
 
@@ -627,6 +667,8 @@ bool syncBoardOverHttp(freeink::SecureHttpClient& http, const Config& cfg, const
   }
   nextState->pageCount = meta->pageCount;
   nextState->pageTotal = meta->pageTotal;
+  nextState->swipeCount = meta->swipeCount;
+  nextState->swipePages = meta->swipePages;
   nextState->showPage = meta->showPage;
   nextState->lastDisplayedPage =
       (hadPrevState && prevState->lastDisplayedPage >= 1u && prevState->lastDisplayedPage <= meta->pageTotal)

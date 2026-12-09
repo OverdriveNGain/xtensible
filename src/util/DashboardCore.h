@@ -30,6 +30,13 @@ inline constexpr size_t MAX_NAV_TARGET_LEN = 32u;
 inline constexpr std::string_view NAV_TARGET_TRANSACTIONS_DETAIL = "transactions_detail";
 inline constexpr std::string_view NAV_TARGET_SPENDING = "spending";
 
+// Physical page numbers. The transactions timeline (2) is tap-only: it is
+// reached from Spending's link and never appears in the swipe ring.
+inline constexpr uint8_t PAGE_REMINDERS = 1;
+inline constexpr uint8_t PAGE_TRANSACTIONS = 2;
+inline constexpr uint8_t PAGE_SPENDING = 3;
+inline constexpr uint8_t PAGE_EVENING_WRAP = 4;
+
 inline constexpr size_t MAX_BMP_BYTES = 128u * 1024u;
 inline constexpr int EXPECTED_BMP_WIDTH = 480;
 inline constexpr int EXPECTED_BMP_HEIGHT = 800;
@@ -114,9 +121,14 @@ struct Config {
 
 struct BoardState {
   // Pages the clock schedule rotates through: the swipe range. Pages whose meta
-  // entry has scheduled:false (the tap-only transactions detail page) are not
+  // entry has scheduled:false (the tap-only transactions page) are not
   // counted here, so a swipe can never land on them.
   uint8_t pageCount = 0;
+  // Ordered physical page numbers a plain swipe visits, as served in
+  // meta.swipe_pages. Empty/zero entries mean "fall back to 1..pageCount" for
+  // state files written by older firmware.
+  std::array<uint8_t, MAX_PAGES> swipePages{};
+  uint8_t swipeCount = 0;
   // Pages the server knows about (and that are cached on SD), including tap-only
   // pages. This is the range a page number may take when the server picks it via
   // meta.show_page. 0 means "same as pageCount" for state files written by older
@@ -136,9 +148,54 @@ struct BoardState {
 };
 
 // Highest page number that may be displayed: every page the server listed, not
-// just the scheduled ones. Swipes still cycle pageCount only.
+// just the scheduled ones. Swipes still cycle the ordered ring only.
 inline uint8_t displayPageCount(const BoardState& state) {
   return (state.pageTotal > state.pageCount) ? state.pageTotal : state.pageCount;
+}
+
+// -- ordered swipe ring ----------------------------------------------------
+// The ring can differ from 1..pageCount in order and contents: before 18:00 it
+// is reminders -> spending, from 18:00 it is evening wrap -> reminders ->
+// spending. The transactions page is always outside it.
+
+inline uint8_t swipeRingCount(const BoardState& state) {
+  if (state.swipeCount > 0u && state.swipeCount <= MAX_PAGES) return state.swipeCount;
+  return (state.pageCount <= MAX_PAGES) ? state.pageCount : MAX_PAGES;
+}
+
+inline uint8_t swipePageAt(const BoardState& state, const uint8_t position1) {
+  const uint8_t count = swipeRingCount(state);
+  if (count == 0u || position1 < 1u || position1 > count) return 0u;
+  if (state.swipeCount > 0u) {
+    const uint8_t page = state.swipePages[static_cast<size_t>(position1 - 1u)];
+    if (page >= 1u && page <= MAX_PAGES) return page;
+  }
+  return position1;  // legacy state: the ring was simply 1..pageCount
+}
+
+// 1-based position of ``page`` in the ring, or 0 when it is not a ring page.
+inline uint8_t swipePosition(const BoardState& state, const uint8_t page) {
+  const uint8_t count = swipeRingCount(state);
+  for (uint8_t pos = 1u; pos <= count; ++pos) {
+    if (swipePageAt(state, pos) == page) return pos;
+  }
+  return 0u;
+}
+
+inline uint8_t nextSwipePage(const BoardState& state, const uint8_t currentPage) {
+  const uint8_t count = swipeRingCount(state);
+  if (count == 0u) return 0u;
+  const uint8_t pos = swipePosition(state, currentPage);
+  if (pos == 0u) return swipePageAt(state, 1u);
+  return swipePageAt(state, static_cast<uint8_t>((pos % count) + 1u));
+}
+
+inline uint8_t prevSwipePage(const BoardState& state, const uint8_t currentPage) {
+  const uint8_t count = swipeRingCount(state);
+  if (count == 0u) return 0u;
+  const uint8_t pos = swipePosition(state, currentPage);
+  if (pos == 0u) return swipePageAt(state, count);
+  return swipePageAt(state, (pos <= 1u) ? count : static_cast<uint8_t>(pos - 1u));
 }
 
 enum class RegionAction : uint8_t {
@@ -174,6 +231,14 @@ inline RegionAction parseRegionAction(const std::string_view raw) {
 // cannot send the device to an unknown page.
 inline bool isKnownNavigateTarget(const std::string_view target) {
   return target == NAV_TARGET_TRANSACTIONS_DETAIL || target == NAV_TARGET_SPENDING;
+}
+
+// Physical page a navigate target names, or 0 for an unknown target. Navigation
+// is local: both pages are already cached with the spending page.
+inline uint8_t navigationTargetPage(const std::string_view target) {
+  if (target == NAV_TARGET_TRANSACTIONS_DETAIL) return PAGE_TRANSACTIONS;
+  if (target == NAV_TARGET_SPENDING) return PAGE_SPENDING;
+  return 0u;
 }
 
 struct InteractiveRegion {
@@ -298,6 +363,7 @@ inline uint8_t countScheduledPages(const std::array<bool, MAX_PAGES>& scheduled,
   if (totalPages == 0u) return 0u;
   const uint8_t limit = (totalPages > MAX_PAGES) ? MAX_PAGES : totalPages;
   uint8_t count = 0u;
+  // cppcheck-suppress knownConditionTrueFalse -- totalPages is a uint8 and may exceed MAX_PAGES
   for (uint8_t i = 0; i < limit; ++i) {
     if (scheduled[i]) ++count;
   }

@@ -234,6 +234,7 @@ struct StateParseCtx {
   std::string key;
   bool inEtagsArray = false;
   bool inTitlesArray = false;
+  bool inSwipeArray = false;
   size_t arrayIdx = 0;
 };
 
@@ -372,6 +373,15 @@ bool loadBoardState(BoardState& out) {
       },
       [](void* c, const char* v, const size_t len) {
         auto* p = static_cast<StateParseCtx*>(c);
+        if (p->objectDepth == 1 && p->arrayDepth == 1 && p->inSwipeArray) {
+          int page = 0;
+          if (parseIntChecked(v, len, page) && page >= 1 && page <= static_cast<int>(MAX_PAGES) &&
+              p->arrayIdx < p->state->swipePages.size()) {
+            p->state->swipePages[p->arrayIdx] = static_cast<uint8_t>(page);
+          }
+          ++p->arrayIdx;
+          return;
+        }
         if (p->objectDepth != 1 || p->arrayDepth != 0) return;
         if (p->key == "pageCount" || p->key == "page_count") {
           int count = 0;
@@ -418,6 +428,7 @@ bool loadBoardState(BoardState& out) {
         if (p->objectDepth == 1 && p->arrayDepth == 1) {
           p->inEtagsArray = (p->key == "etags");
           p->inTitlesArray = (p->key == "titles");
+          p->inSwipeArray = (p->key == "swipePages" || p->key == "swipe_pages");
           p->arrayIdx = 0;
         }
       },
@@ -426,6 +437,7 @@ bool loadBoardState(BoardState& out) {
         if (p->arrayDepth == 1) {
           p->inEtagsArray = false;
           p->inTitlesArray = false;
+          p->inSwipeArray = false;
         }
         if (p->arrayDepth > 0) --p->arrayDepth;
       },
@@ -446,6 +458,15 @@ bool loadBoardState(BoardState& out) {
   if (out.pageTotal < out.pageCount) out.pageTotal = out.pageCount;
   out.showPage = clampPage(ctx.rawShow, out.pageTotal);
   out.lastDisplayedPage = clampPage((ctx.rawLast > 0) ? ctx.rawLast : static_cast<int>(out.showPage), out.pageTotal);
+  out.swipeCount = (out.pageCount <= MAX_PAGES) ? out.pageCount : MAX_PAGES;
+  // cppcheck-suppress knownConditionTrueFalse -- pageCount comes from the JSON file
+  if (out.swipeCount > 0u) {
+    const bool anySwipe = std::any_of(out.swipePages.begin(), out.swipePages.begin() + out.swipeCount,
+                                      [](const uint8_t page) { return page >= 1u; });
+    if (!anySwipe) {
+      for (uint8_t i = 0; i < out.swipeCount; ++i) out.swipePages[i] = static_cast<uint8_t>(i + 1u);
+    }
+  }
   return true;
 }
 
@@ -456,7 +477,7 @@ bool saveBoardState(const BoardState& state) {
   const uint8_t last = clampPage(state.lastDisplayedPage, total);
 
   std::string json;
-  json.reserve(640u + static_cast<size_t>(count) * 128u);
+  json.reserve(720u + static_cast<size_t>(total) * 128u);
   char hdrBuf[192];
   std::snprintf(hdrBuf, sizeof(hdrBuf),
                 "{\"pageCount\":%u,\"pageTotal\":%u,\"showPage\":%u,\"lastDisplayedPage\":%u,\"nextWakeSeconds\":%lu,"
@@ -475,13 +496,21 @@ bool saveBoardState(const BoardState& state) {
     appendJsonString(json, state.lastWakeCause);
   }
 
-  json.append(",\"etags\":[");
+  json.append(",\"swipePages\":[");
   for (size_t i = 0; i < count; ++i) {
+    if (i > 0u) json.push_back(',');
+    const uint8_t page = state.swipePages[i];
+    char numBuf[8];
+    std::snprintf(numBuf, sizeof(numBuf), "%u", static_cast<unsigned>(page >= 1u ? page : (i + 1u)));
+    json.append(numBuf);
+  }
+  json.append("],\"etags\":[");
+  for (size_t i = 0; i < total; ++i) {
     if (i > 0u) json.push_back(',');
     appendJsonString(json, state.etags[i]);
   }
   json.append("],\"titles\":[");
-  for (size_t i = 0; i < count; ++i) {
+  for (size_t i = 0; i < total; ++i) {
     if (i > 0u) json.push_back(',');
     appendJsonString(json, state.titles[i]);
   }

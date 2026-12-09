@@ -501,6 +501,49 @@ TEST(DashboardCore, DisplayRangeIncludesTapOnlyPages) {
   EXPECT_EQ(dashboard::displayPageCount(odd), 6u);
 }
 
+TEST(DashboardCore, OrderedSwipeRing) {
+  dashboard::BoardState state;
+  state.pageTotal = 4;
+  state.pageCount = 3;
+  state.swipeCount = 3;
+  state.swipePages = {1, 3, 4};
+
+  EXPECT_EQ(dashboard::swipeRingCount(state), 3u);
+  EXPECT_EQ(dashboard::swipePageAt(state, 1), 1u);
+  EXPECT_EQ(dashboard::swipePageAt(state, 2), 3u);
+  EXPECT_EQ(dashboard::swipePageAt(state, 3), 4u);
+  EXPECT_EQ(dashboard::swipePageAt(state, 4), 0u);
+  EXPECT_EQ(dashboard::swipePosition(state, 1), 1u);
+  EXPECT_EQ(dashboard::swipePosition(state, 3), 2u);
+  EXPECT_EQ(dashboard::swipePosition(state, 4), 3u);
+  // The transactions page is outside the ring.
+  EXPECT_EQ(dashboard::swipePosition(state, dashboard::PAGE_TRANSACTIONS), 0u);
+
+  EXPECT_EQ(dashboard::nextSwipePage(state, 4), 1u);  // wraps
+  EXPECT_EQ(dashboard::prevSwipePage(state, 1), 4u);  // wraps
+  EXPECT_EQ(dashboard::nextSwipePage(state, dashboard::PAGE_TRANSACTIONS), 1u);
+  EXPECT_EQ(dashboard::prevSwipePage(state, dashboard::PAGE_TRANSACTIONS), 4u);
+
+  // Evening order starts at the wrap page.
+  state.swipePages = {4, 1, 3};
+  EXPECT_EQ(dashboard::swipePosition(state, 4), 1u);
+  EXPECT_EQ(dashboard::swipePosition(state, 3), 3u);
+  EXPECT_EQ(dashboard::nextSwipePage(state, 4), 1u);
+  EXPECT_EQ(dashboard::prevSwipePage(state, 4), 3u);
+
+  // Older state files have no ring: fall back to 1..pageCount.
+  dashboard::BoardState legacy;
+  legacy.pageCount = 3;
+  EXPECT_EQ(dashboard::swipeRingCount(legacy), 3u);
+  EXPECT_EQ(dashboard::swipePageAt(legacy, 2), 2u);
+  EXPECT_EQ(dashboard::nextSwipePage(legacy, 3), 1u);
+
+  // Tap navigation resolves to physical pages locally.
+  EXPECT_EQ(dashboard::navigationTargetPage(dashboard::NAV_TARGET_TRANSACTIONS_DETAIL), dashboard::PAGE_TRANSACTIONS);
+  EXPECT_EQ(dashboard::navigationTargetPage(dashboard::NAV_TARGET_SPENDING), dashboard::PAGE_SPENDING);
+  EXPECT_EQ(dashboard::navigationTargetPage("nope"), 0u);
+}
+
 TEST(DashboardCore, BuildsMetaForceAndActionUrls) {
   EXPECT_EQ(dashboard::buildMetaUrl("https://dashboard.example.com/board/", dashboard::Orientation::Auto, true),
             "https://dashboard.example.com/board/api/v1/board/meta?force=1");

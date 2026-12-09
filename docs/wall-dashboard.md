@@ -68,7 +68,7 @@ Wall Dashboard Mode works together with the companion server repository [`Overdr
 
 - Pages are cached atomically (`.part` validated then `replaceFile`) at `/board/page-{n}.bmp` (`1`-based up to `16` pages).
 - `/board/state.json` tracks:
-  - `pageCount`: number of cached pages
+  - `pageCount` / `swipePages`: the ordered swipe ring length and physical page order from `meta.swipe_pages`
   - `etags`: per-page `ETag` list (`If-None-Match` sends `304` for unchanged pages)
   - `titles`: page titles read from `meta` (never hardcoded)
   - `orientation`: active canvas orientation (`portrait` or `landscape`)
@@ -81,13 +81,14 @@ Wall Dashboard Mode works together with the companion server repository [`Overdr
 
 ## Navigation, Indicator & Diagnostics Screen
 
-- **Swipe / Taps**: Horizontal swipe left (or tap right third) advances to the next page; swipe right (or tap left third) goes to the previous page, wrapping at both ends (works completely offline).
+- **Swipe / Taps**: Horizontal swipe left (or tap right third) advances to the next page in `meta.swipe_pages`; swipe right (or tap left third) goes to the previous one, wrapping at both ends (works completely offline). Before 18:00 the ring is Reminders → Spending; from 18:00 it is Evening Wrap → Reminders → Spending. A page outside the ring (the transactions timeline) returns to Spending on any turn.
 - **Interactive UI elements**:
   - **Reminder checkboxes (Pages 1 & 4)**: Tapping the padded hit-box around any visible reminder checkbox on Page 1 (Reminders) or Page 4 (Evening Wrap) opens a confirmation dialog (`Cancel` / `Mark Done`) showing the reminder name. Confirming connects to saved Wi-Fi, sends `POST <baseUrl>/api/v1/board/action`, refreshes all changed pages (`?force=1` + ETag diff), and repaints with a full refresh.
-  - **Top-bar Refresh button (Page 1)**: Tapping `Refresh` in the upper-right header of Page 1 (Reminders) connects to saved Wi-Fi, fetches `GET <baseUrl>/api/v1/board/meta?force=1`, downloads any changed pages across the board, and repaints.
+  - **Top-bar Refresh button (every page)**: Tapping `Refresh` in the upper-right header connects to saved Wi-Fi, fetches `GET <baseUrl>/api/v1/board/meta?force=1`, downloads any changed pages across the board, and repaints. The pill is centred across the title and subheader.
+  - **Transactions link (Page 3 → Page 2)**: The underlined `See all transactions` link and Page 2's back chevron are local page changes. Both pages are already cached by the last sync, so neither posts an action nor refetches `meta`.
   - **Hit-box precedence**: Interactive hit-boxes are checked before left/right-third page turns; swipes and side buttons always flip pages. If Wi-Fi or the server is unreachable, the cached pages stay intact and an error dialog offers `Retry` or `OK`.
 - **Physical buttons**: Previous / Next side keys (`PageBack` / `PageForward`, plus `Left` / `Right` in simulator) perform the same wrapped page turn.
-- **Page indicator**: Rendered at display time in the bottom `24 px` strip (`n/total` plus filled/hollow dots, black ink on a solid white strip) at the bottom edge of whichever canvas (`480x800` or `800x480`) is delivered.
+- **Page indicator**: Rendered at display time in the bottom `24 px` strip at the bottom edge of whichever canvas (`480x800` or `800x480`) is delivered. The page position (`n/total`) and filled/hollow dots are flush left; the right side shows the last successful sync time as `Updated H:MM AM/PM` (or `Updated --` before a sync). Black ink on a solid white strip.
 - **Diagnostics screen**: Reachable offline from the dashboard by **triple-tapping** or **long-pressing** the bottom 24 px indicator bar, or via `Settings -> System -> Dashboard Diagnostics`. Displays last wake cause, last sync time, a snapshot `Next sync in:` estimate (captured on screen entry), orientation, current page and full-refresh cadence, battery percent and power source, Wi-Fi RSSI, free SD space, per-page ETags, and the last 5 lines of `wake.log`.
 - **Session persistence**: When sleeping from `DashboardActivity` (idle timeout or Power button), `SleepActivity` is skipped so the dashboard image remains on screen. Next timer wake restores `showPage`.
 
