@@ -74,10 +74,15 @@ Wall Dashboard Mode works together with the companion server repository [`Overdr
   - `nextWakeSeconds` / `nextPageAt`: server-provided wake cadence and boundary timestamp
   - `lastSyncTime` / `lastSyncEpoch`: timestamp of the last successful sync
   - `lastWifiRssi` / `lastWakeCause`: telemetry displayed on the Diagnostics screen
+- `/board/regions.json` caches the per-page interactive hit-box map (`regions` from `meta`) in the active canvas's pixel coordinates.
 
 ## Navigation, Indicator & Diagnostics Screen
 
 - **Swipe / Taps**: Horizontal swipe left (or tap right third) advances to the next page; swipe right (or tap left third) goes to the previous page, wrapping at both ends (works completely offline).
+- **Interactive UI elements**:
+  - **Reminder checkboxes (Pages 1 & 4)**: Tapping the padded hit-box around any visible reminder checkbox on Page 1 (Reminders) or Page 4 (Evening Wrap) opens a confirmation dialog (`Cancel` / `Mark Done`) showing the reminder name. Confirming connects to saved Wi-Fi, sends `POST <baseUrl>/api/v1/board/action`, refreshes all changed pages (`?force=1` + ETag diff), and repaints with a full refresh.
+  - **Top-bar Refresh button (Page 1)**: Tapping `Refresh` in the upper-right header of Page 1 (Reminders) connects to saved Wi-Fi, fetches `GET <baseUrl>/api/v1/board/meta?force=1`, downloads any changed pages across the board, and repaints.
+  - **Hit-box precedence**: Interactive hit-boxes are checked before left/right-third page turns; swipes and side buttons always flip pages. If Wi-Fi or the server is unreachable, the cached pages stay intact and an error dialog offers `Retry` or `OK`.
 - **Physical buttons**: Previous / Next side keys (`PageBack` / `PageForward`, plus `Left` / `Right` in simulator) perform the same wrapped page turn.
 - **Page indicator**: Rendered at display time in the bottom `24 px` strip (`n/total` plus filled/hollow dots, black ink on a solid white strip) at the bottom edge of whichever canvas (`480x800` or `800x480`) is delivered.
 - **Diagnostics screen**: Reachable offline from the dashboard by **triple-tapping** or **long-pressing** the bottom 24 px indicator bar, or via `Settings -> System -> Dashboard Diagnostics`. Displays last wake cause, last sync time, orientation, current page and full-refresh cadence, battery percent and power source, Wi-Fi RSSI, free SD space, per-page ETags, and the last 5 lines of `wake.log`.

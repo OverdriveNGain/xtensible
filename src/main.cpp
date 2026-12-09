@@ -471,6 +471,51 @@ static bool joinWifiForSleep(const bool showPopup, const unsigned long deadlineM
   return true;
 }
 
+#if CROSSPOINT_DASHBOARD_ENABLED
+static bool joinWifiForDashboardInteractive(const unsigned long deadlineMs) {
+  if (WiFi.status() == WL_CONNECTED) return true;
+  WIFI_STORE.loadFromFile();
+  WiFi.mode(WIFI_STA);
+  const std::vector<WifiCredential> networks = pickSleepNetworks();
+  if (networks.empty()) {
+    LOG_INF("DASH", "Interactive WiFi join skipped: no saved network in range");
+    return false;
+  }
+  if (deadlineMs != 0 && static_cast<long>(millis() - deadlineMs) >= 0) {
+    return false;
+  }
+  WiFi.persistent(false);
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  for (const WifiCredential& network : networks) {
+    if (deadlineMs != 0 && static_cast<long>(millis() - deadlineMs) >= 0) break;
+    LOG_INF("DASH", "Interactive joining %s", network.ssid.c_str());
+    WiFi.disconnect(true, true);
+    delay(100);
+    unsigned long joinDeadline = millis() + 10000UL;
+    if (deadlineMs != 0) {
+      const long remaining = static_cast<long>(deadlineMs - millis());
+      if (remaining <= 0) break;
+      if (static_cast<unsigned long>(remaining) < 10000UL) {
+        joinDeadline = deadlineMs;
+      }
+    }
+    WiFi.begin(network.ssid.c_str(), network.password.c_str());
+    while (WiFi.status() != WL_CONNECTED && static_cast<long>(millis() - joinDeadline) < 0) {
+      resetTaskWatchdogIfSubscribed();
+      delay(100);
+    }
+    if (WiFi.status() == WL_CONNECTED) break;
+    LOG_INF("DASH", "Interactive join of %s timed out (status %d)", network.ssid.c_str(),
+            static_cast<int>(WiFi.status()));
+  }
+  if (WiFi.status() != WL_CONNECTED) return false;
+  WiFi.setSleep(false);
+  trustedtime::startSync();
+  return true;
+}
+#endif
+
 constexpr pluginevents::DrainLimits SLEEP_DRAIN_LIMITS{4, 15000};
 
 // Plugin-event delivery on the way into deep sleep. sleep.enter is delivered
@@ -830,6 +875,7 @@ void setup() {
 
 #if CROSSPOINT_DASHBOARD_ENABLED
   dashboard::onBootWithStorage(wakeupReason, rebootedFromPanic);
+  dashboard::setInteractiveWifiJoiner(joinWifiForDashboardInteractive);
   if (wakeupReason == HalGPIO::WakeupReason::Timer && !rebootedFromPanic) {
     dashboard::runTimerWake(gpio, renderer, setupDisplayForDashboardWake,
                             [](const unsigned long deadlineMs) { return joinWifiForSleep(false, deadlineMs); });

@@ -21,12 +21,37 @@
 
 #include <cstdint>
 
+#include "DashboardCore.h"
+
 class GfxRenderer;
 
 namespace dashboard {
 
 using WifiJoinFn = bool (*)(unsigned long deadlineMs);
 using PrepareDisplayFn = void (*)();
+
+enum class InteractiveResultStatus : uint8_t {
+  Ok = 0,
+  AlreadyDone = 1,
+  Conflict = 2,
+  WifiFailed = 3,
+  AuthFailed = 4,
+  Timeout = 5,
+  ServerError = 6,
+  ConfigError = 7,
+  StorageError = 8,
+  Oom = 9,
+};
+
+struct InteractiveResult {
+  InteractiveResultStatus status = InteractiveResultStatus::Ok;
+  int httpStatus = 0;
+};
+
+void setInteractiveWifiJoiner(WifiJoinFn joinWifi);
+InteractiveResult runInteractiveRefresh(BoardState& outState, BoardRegions& outRegions);
+InteractiveResult runInteractiveCompleteReminder(int32_t reminderId, int32_t occurrenceId, BoardState& outState,
+                                                 BoardRegions& outRegions);
 
 // Fail-closed SD mount failure handler on a timer wake: logs and re-arms the
 // timer without touching the panel when a prior dashboard cycle armed the timer.

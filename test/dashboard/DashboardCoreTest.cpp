@@ -334,3 +334,81 @@ TEST(DashboardCore, BuildsMetaPageUrlsAndBoardPaths) {
   EXPECT_FALSE(dashboard::buildPageFilePath(0, path, sizeof(path)));
   EXPECT_FALSE(dashboard::buildPageFilePath(dashboard::MAX_PAGES + 1u, path, sizeof(path)));
 }
+
+TEST(DashboardCore, RegionActionParsingAndHitTesting) {
+  EXPECT_EQ(dashboard::parseRegionAction("refresh"), dashboard::RegionAction::Refresh);
+  EXPECT_EQ(dashboard::parseRegionAction("reminder_done"), dashboard::RegionAction::ReminderDone);
+  EXPECT_EQ(dashboard::parseRegionAction("unknown"), dashboard::RegionAction::None);
+  EXPECT_STREQ(dashboard::regionActionToString(dashboard::RegionAction::Refresh), "refresh");
+  EXPECT_STREQ(dashboard::regionActionToString(dashboard::RegionAction::ReminderDone), "reminder_done");
+  EXPECT_STREQ(dashboard::regionActionToString(dashboard::RegionAction::None), "none");
+
+  dashboard::InteractiveRegion invalidDim;
+  invalidDim.action = dashboard::RegionAction::Refresh;
+  invalidDim.x = 10;
+  invalidDim.y = 10;
+  invalidDim.w = 0;
+  invalidDim.h = 20;
+  EXPECT_FALSE(dashboard::isValidRegion(invalidDim));
+
+  dashboard::InteractiveRegion invalidDone;
+  invalidDone.action = dashboard::RegionAction::ReminderDone;
+  invalidDone.x = 10;
+  invalidDone.y = 10;
+  invalidDone.w = 50;
+  invalidDone.h = 50;
+  invalidDone.reminderId = 1;
+  invalidDone.occurrenceId = 0;
+  EXPECT_FALSE(dashboard::isValidRegion(invalidDone));
+
+  dashboard::InteractiveRegion refreshBtn;
+  refreshBtn.action = dashboard::RegionAction::Refresh;
+  refreshBtn.x = 340;
+  refreshBtn.y = 14;
+  refreshBtn.w = 120;
+  refreshBtn.h = 58;
+  EXPECT_TRUE(dashboard::isValidRegion(refreshBtn));
+
+  dashboard::InteractiveRegion doneBox;
+  doneBox.action = dashboard::RegionAction::ReminderDone;
+  doneBox.x = 6;
+  doneBox.y = 126;
+  doneBox.w = 56;
+  doneBox.h = 56;
+  doneBox.reminderId = 12;
+  doneBox.occurrenceId = 42;
+  EXPECT_TRUE(dashboard::isValidRegion(doneBox));
+
+  std::vector<dashboard::InteractiveRegion> regions{invalidDim, invalidDone, refreshBtn, doneBox};
+  // Inclusive start, exclusive end: [x, x+w) x [y, y+h)
+  const auto* hit1 = dashboard::hitTestRegions(regions, 340, 14);
+  ASSERT_NE(hit1, nullptr);
+  EXPECT_EQ(hit1->action, dashboard::RegionAction::Refresh);
+  EXPECT_EQ(dashboard::hitTestRegions(regions, 460, 14), nullptr);
+  EXPECT_EQ(dashboard::hitTestRegions(regions, 340, 72), nullptr);
+
+  const auto* hit2 = dashboard::hitTestRegions(regions, 61, 181);
+  ASSERT_NE(hit2, nullptr);
+  EXPECT_EQ(hit2->action, dashboard::RegionAction::ReminderDone);
+  EXPECT_EQ(hit2->reminderId, 12);
+  EXPECT_EQ(hit2->occurrenceId, 42);
+  EXPECT_EQ(dashboard::hitTestRegions(regions, 62, 181), nullptr);
+}
+
+TEST(DashboardCore, BuildsMetaForceAndActionUrls) {
+  EXPECT_EQ(dashboard::buildMetaUrl("https://dashboard.example.com/board/", dashboard::Orientation::Auto, true),
+            "https://dashboard.example.com/board/api/v1/board/meta?force=1");
+  EXPECT_EQ(dashboard::buildMetaUrl("https://dashboard.example.com/board", dashboard::Orientation::Portrait, false),
+            "https://dashboard.example.com/board/api/v1/board/meta?orientation=portrait");
+  EXPECT_EQ(dashboard::buildMetaUrl("https://dashboard.example.com/board", dashboard::Orientation::Landscape, true),
+            "https://dashboard.example.com/board/api/v1/board/meta?orientation=landscape&force=1");
+
+  EXPECT_EQ(dashboard::buildActionUrl("https://dashboard.example.com/board/"),
+            "https://dashboard.example.com/board/api/v1/board/action");
+  EXPECT_EQ(dashboard::buildActionUrl("not-a-url"), "");
+
+  EXPECT_EQ(dashboard::buildReminderDonePayload(0, 42), "");
+  EXPECT_EQ(dashboard::buildReminderDonePayload(12, -1), "");
+  EXPECT_EQ(dashboard::buildReminderDonePayload(12, 42),
+            "{\"action\":\"reminder_done\",\"reminder_id\":12,\"occurrence_id\":42}");
+}

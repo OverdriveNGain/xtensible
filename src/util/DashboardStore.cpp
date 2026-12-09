@@ -18,6 +18,7 @@ namespace {
 
 constexpr size_t MAX_CONFIG_FILE_BYTES = 4096u;
 constexpr size_t MAX_STATE_FILE_BYTES = 8192u;
+constexpr size_t MAX_REGIONS_FILE_BYTES = 24576u;
 constexpr size_t MAX_TITLE_LEN = 64u;
 constexpr size_t WAKE_LOG_TAIL_READ_BYTES = 2048u;
 
@@ -226,6 +227,18 @@ struct StateParseCtx {
   bool inEtagsArray = false;
   bool inTitlesArray = false;
   size_t arrayIdx = 0;
+};
+
+struct RegionsParseCtx {
+  BoardRegions* regions = nullptr;
+  int objectDepth = 0;
+  int arrayDepth = 0;
+  std::string key;
+  bool inPagesArray = false;
+  bool inRegionObj = false;
+  size_t nextPageIdx = 0;
+  size_t currentPageIdx = 0;
+  InteractiveRegion currentRegion;
 };
 
 }  // namespace
@@ -458,6 +471,159 @@ bool saveBoardState(const BoardState& state) {
   json.append("]}");
 
   return atomicWriteFile(BOARD_DIR, BOARD_STATE_TMP_PATH, BOARD_STATE_PATH, json);
+}
+
+bool loadBoardRegions(BoardRegions& out) {
+  out = BoardRegions{};
+  std::string raw;
+  if (!Storage.readFileToString("DASH", BOARD_REGIONS_PATH, MAX_REGIONS_FILE_BYTES, raw)) {
+    return false;
+  }
+
+  RegionsParseCtx ctx;
+  ctx.regions = &out;
+
+  const JsonCallbacks cb{
+      &ctx,
+      [](void* c, const char* k, const size_t len) {
+        auto* p = static_cast<RegionsParseCtx*>(c);
+        if ((p->objectDepth == 1 && p->arrayDepth == 0) ||
+            (p->inRegionObj && p->objectDepth == 2 && p->arrayDepth == 2)) {
+          p->key.assign(k, len);
+        }
+      },
+      [](void* c, const char* v, const size_t len) {
+        auto* p = static_cast<RegionsParseCtx*>(c);
+        if (!p->inRegionObj || p->objectDepth != 2 || p->arrayDepth != 2) return;
+        const std::string_view sv(v, len);
+        if (p->key == "action") {
+          p->currentRegion.action = parseRegionAction(sv);
+        } else if (p->key == "label") {
+          p->currentRegion.label = sanitizeHeaderValue(sv, MAX_REGION_LABEL_LEN);
+        } else if (p->key == "confirmTitle" || p->key == "confirm_title") {
+          p->currentRegion.confirmTitle = sanitizeHeaderValue(sv, MAX_REGION_TITLE_LEN);
+        }
+      },
+      [](void* c, const char* v, const size_t len) {
+        auto* p = static_cast<RegionsParseCtx*>(c);
+        if (!p->inRegionObj || p->objectDepth != 2 || p->arrayDepth != 2) return;
+        int val = 0;
+        if (!parseIntChecked(v, len, val)) return;
+        if (p->key == "x") {
+          p->currentRegion.x = static_cast<int16_t>(std::clamp(val, -32768, 32767));
+        } else if (p->key == "y") {
+          p->currentRegion.y = static_cast<int16_t>(std::clamp(val, -32768, 32767));
+        } else if (p->key == "w") {
+          p->currentRegion.w = static_cast<int16_t>(std::clamp(val, -32768, 32767));
+        } else if (p->key == "h") {
+          p->currentRegion.h = static_cast<int16_t>(std::clamp(val, -32768, 32767));
+        } else if (p->key == "reminderId" || p->key == "reminder_id") {
+          p->currentRegion.reminderId = static_cast<int32_t>(val);
+        } else if (p->key == "occurrenceId" || p->key == "occurrence_id") {
+          p->currentRegion.occurrenceId = static_cast<int32_t>(val);
+        }
+      },
+      [](void*, bool) {},
+      [](void*) {},
+      [](void* c) {
+        auto* p = static_cast<RegionsParseCtx*>(c);
+        ++p->objectDepth;
+        if (p->inPagesArray && p->arrayDepth == 2 && p->objectDepth == 2) {
+          p->currentRegion = InteractiveRegion{};
+          p->inRegionObj = true;
+          p->key.clear();
+        }
+      },
+      [](void* c) {
+        auto* p = static_cast<RegionsParseCtx*>(c);
+        if (p->inRegionObj && p->objectDepth == 2 && p->arrayDepth == 2) {
+          if (p->currentPageIdx < MAX_PAGES && p->regions->pages[p->currentPageIdx].size() < MAX_PAGE_REGIONS &&
+              isValidRegion(p->currentRegion)) {
+            p->regions->pages[p->currentPageIdx].push_back(std::move(p->currentRegion));
+          }
+          p->inRegionObj = false;
+          p->key.clear();
+        }
+        if (p->objectDepth > 0) --p->objectDepth;
+      },
+      [](void* c) {
+        auto* p = static_cast<RegionsParseCtx*>(c);
+        ++p->arrayDepth;
+        if (p->objectDepth == 1 && p->arrayDepth == 1) {
+          p->inPagesArray = (p->key == "pages");
+          p->nextPageIdx = 0;
+        } else if (p->inPagesArray && p->objectDepth == 1 && p->arrayDepth == 2) {
+          p->currentPageIdx = p->nextPageIdx++;
+        }
+      },
+      [](void* c) {
+        auto* p = static_cast<RegionsParseCtx*>(c);
+        if (p->arrayDepth == 1) {
+          p->inPagesArray = false;
+        }
+        if (p->arrayDepth > 0) --p->arrayDepth;
+      },
+  };
+
+  auto parser = makeUniqueNoThrow<StreamingJsonParser>(cb);
+  if (!parser) {
+    LOG_ERR("DASH", "OOM allocating JSON parser for %s", BOARD_REGIONS_PATH);
+    return false;
+  }
+  parser->feed(raw.data(), raw.size());
+  if (parser->hasError() || ctx.objectDepth != 0 || ctx.arrayDepth != 0) {
+    LOG_ERR("DASH", "Failed to parse %s", BOARD_REGIONS_PATH);
+    out = BoardRegions{};
+    return false;
+  }
+  return true;
+}
+
+bool saveBoardRegions(const BoardRegions& regions) {
+  std::string json;
+  json.reserve(512u);
+  json.append("{\"pages\":[");
+  for (size_t p = 0; p < MAX_PAGES; ++p) {
+    if (p > 0u) json.push_back(',');
+    json.push_back('[');
+    bool first = true;
+    const auto& list = regions.pages[p];
+    const size_t limit = std::min(list.size(), MAX_PAGE_REGIONS);
+    for (size_t i = 0; i < limit; ++i) {
+      const InteractiveRegion& r = list[i];
+      if (!isValidRegion(r)) continue;
+      if (!first) json.push_back(',');
+      first = false;
+      char numBuf[160];
+      std::snprintf(numBuf, sizeof(numBuf), "{\"action\":");
+      json.append(numBuf);
+      appendJsonString(json, regionActionToString(r.action));
+      std::snprintf(numBuf, sizeof(numBuf), ",\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d", static_cast<int>(r.x),
+                    static_cast<int>(r.y), static_cast<int>(r.w), static_cast<int>(r.h));
+      json.append(numBuf);
+      if (r.reminderId > 0) {
+        std::snprintf(numBuf, sizeof(numBuf), ",\"reminder_id\":%ld", static_cast<long>(r.reminderId));
+        json.append(numBuf);
+      }
+      if (r.occurrenceId > 0) {
+        std::snprintf(numBuf, sizeof(numBuf), ",\"occurrence_id\":%ld", static_cast<long>(r.occurrenceId));
+        json.append(numBuf);
+      }
+      if (!r.label.empty()) {
+        json.append(",\"label\":");
+        appendJsonString(json, r.label);
+      }
+      if (!r.confirmTitle.empty()) {
+        json.append(",\"confirm_title\":");
+        appendJsonString(json, r.confirmTitle);
+      }
+      json.push_back('}');
+    }
+    json.push_back(']');
+  }
+  json.append("]}");
+
+  return atomicWriteFile(BOARD_DIR, BOARD_REGIONS_TMP_PATH, BOARD_REGIONS_PATH, json);
 }
 
 bool updateLastDisplayedPage(const uint8_t page) {

@@ -6,6 +6,7 @@
 #include <Bitmap.h>
 #include <HalDisplay.h>
 #include <HalStorage.h>
+#include <I18n.h>
 #include <Logging.h>
 #include <Memory.h>
 
@@ -13,6 +14,7 @@
 #include <cstdio>
 
 #include "DashboardDiagnosticsActivity.h"
+#include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/DashboardStore.h"
 
@@ -120,6 +122,9 @@ void DashboardActivity::onEnter() {
   if (!dashboard::loadBoardState(boardState)) {
     boardState = dashboard::BoardState{};
   }
+  if (!dashboard::loadBoardRegions(boardRegions)) {
+    boardRegions = dashboard::BoardRegions{};
+  }
 
   if (boardState.pageCount > 0u) {
     const uint8_t startPage = (initialPage > 0u) ? initialPage : boardState.showPage;
@@ -131,11 +136,26 @@ void DashboardActivity::onEnter() {
   flipsSinceFullRefresh = 0u;
   diagTapCount = 0u;
   diagFirstTapMs = 0u;
+  actionPopup.dismiss();
+  statusOverlay.clear();
+  pendingOp = PendingOp::None;
+  pendingReminderId = 0;
+  pendingOccurrenceId = 0;
+  pendingLabel.clear();
   nextRefreshMode = HalDisplay::FULL_REFRESH;
   requestUpdate();
 }
 
 void DashboardActivity::onExit() {
+  actionPopup.dismiss();
+  statusOverlay.clear();
+  for (auto& pageRegions : boardRegions.pages) {
+    pageRegions.clear();
+  }
+  pendingOp = PendingOp::None;
+  pendingReminderId = 0;
+  pendingOccurrenceId = 0;
+  pendingLabel.clear();
   // Always restore Portrait so Home, Settings, and Diagnostics render normally.
   renderer.setOrientation(GfxRenderer::Portrait);
   Activity::onExit();
@@ -178,10 +198,146 @@ void DashboardActivity::openDiagnostics() {
   });
 }
 
+void DashboardActivity::showConfirmReminder(const dashboard::InteractiveRegion& region) {
+  pendingReminderId = region.reminderId;
+  pendingOccurrenceId = region.occurrenceId;
+  pendingLabel = region.label;
+  const std::string title = region.confirmTitle.empty() ? std::string("Mark reminder done?") : region.confirmTitle;
+  const char* options[] = {tr(STR_CANCEL), "Mark Done"};
+  {
+    RenderLock lock;
+    actionPopup.show(title.c_str(), pendingLabel.c_str(), options, 2, 0, [this](const int index) {
+      if (index == 1) {
+        pendingOp = PendingOp::CompleteReminder;
+      } else {
+        nextRefreshMode = HalDisplay::FAST_REFRESH;
+        requestUpdate();
+      }
+    });
+  }
+  requestUpdate();
+}
+
+void DashboardActivity::showResultPopup(const char* title, const char* message, const PendingOp retryOp) {
+  RenderLock lock;
+  if (retryOp != PendingOp::None) {
+    const char* options[] = {tr(STR_OK_BUTTON), tr(STR_RETRY)};
+    actionPopup.showMessage(title, message, options, 2, 1, [this, retryOp](const int index) {
+      if (index == 1) {
+        pendingOp = retryOp;
+      } else {
+        nextRefreshMode = HalDisplay::FAST_REFRESH;
+        requestUpdate();
+      }
+    });
+  } else {
+    const char* options[] = {tr(STR_OK_BUTTON)};
+    actionPopup.showMessage(title, message, options, 1, 0, [this](const int) {
+      nextRefreshMode = HalDisplay::FULL_REFRESH;
+      requestUpdate();
+    });
+  }
+  requestUpdate();
+}
+
+void DashboardActivity::executePendingOp() {
+  const PendingOp op = pendingOp;
+  pendingOp = PendingOp::None;
+  if (op == PendingOp::None) return;
+
+#if CROSSPOINT_DASHBOARD_ENABLED
+  {
+    RenderLock lock;
+    statusOverlay = (op == PendingOp::Refresh) ? "Refreshing..." : "Marking done...";
+  }
+  requestUpdateAndWait();
+
+  auto nextState = makeUniqueNoThrow<dashboard::BoardState>();
+  auto nextRegions = makeUniqueNoThrow<dashboard::BoardRegions>();
+  dashboard::InteractiveResult res;
+  if (!nextState || !nextRegions) {
+    res.status = dashboard::InteractiveResultStatus::Oom;
+  } else if (op == PendingOp::Refresh) {
+    res = dashboard::runInteractiveRefresh(*nextState, *nextRegions);
+  } else {
+    res = dashboard::runInteractiveCompleteReminder(pendingReminderId, pendingOccurrenceId, *nextState, *nextRegions);
+  }
+
+  {
+    RenderLock lock;
+    statusOverlay.clear();
+    const bool applyUpdatedBoard =
+        (res.status == dashboard::InteractiveResultStatus::Ok ||
+         res.status == dashboard::InteractiveResultStatus::AlreadyDone ||
+         (res.status == dashboard::InteractiveResultStatus::Conflict && nextState && nextState->pageCount > 0u));
+    if (applyUpdatedBoard && nextState && nextRegions) {
+      boardState = std::move(*nextState);
+      boardRegions = std::move(*nextRegions);
+      if (boardState.pageCount > 0u) {
+        currentPage = dashboard::clampPage(currentPage > 0u ? currentPage : boardState.showPage, boardState.pageCount);
+      } else {
+        currentPage = 0u;
+      }
+      flipsSinceFullRefresh = 0u;
+      nextRefreshMode = HalDisplay::FULL_REFRESH;
+    }
+  }
+
+  switch (res.status) {
+    case dashboard::InteractiveResultStatus::Ok:
+      requestUpdate();
+      break;
+    case dashboard::InteractiveResultStatus::AlreadyDone:
+      showResultPopup("Already done", "This reminder was already completed.", PendingOp::None);
+      break;
+    case dashboard::InteractiveResultStatus::Conflict:
+      showResultPopup("Board updated", "Reminder state changed. Page refreshed.", PendingOp::None);
+      break;
+    case dashboard::InteractiveResultStatus::WifiFailed:
+      showResultPopup("Wi-Fi failed", "Could not connect to a saved Wi-Fi network.", op);
+      break;
+    case dashboard::InteractiveResultStatus::AuthFailed:
+      showResultPopup("Auth failed", "Server rejected the board token (401).", PendingOp::None);
+      break;
+    case dashboard::InteractiveResultStatus::Timeout:
+      showResultPopup("Timed out", "Dashboard server did not respond in time.", op);
+      break;
+    case dashboard::InteractiveResultStatus::ConfigError:
+      showResultPopup("Not configured", "Check dashboard.json baseUrl and token.", PendingOp::None);
+      break;
+    case dashboard::InteractiveResultStatus::StorageError:
+      showResultPopup("SD error", "Could not write updated board files.", op);
+      break;
+    case dashboard::InteractiveResultStatus::Oom:
+      showResultPopup("Memory low", "Not enough memory to sync right now.", PendingOp::None);
+      break;
+    case dashboard::InteractiveResultStatus::ServerError:
+    default:
+      showResultPopup("Sync failed", "Could not reach the dashboard server.", op);
+      break;
+  }
+#else
+  showResultPopup("Dashboard", "Network sync is unavailable in the simulator.", PendingOp::None);
+#endif
+}
+
 void DashboardActivity::loop() {
   if (mappedInput.wasHomeKeyLongPressed()) {
     mappedInput.resetHomeButtonInput();
     onGoHome();
+    return;
+  }
+
+  if (actionPopup.isActive()) {
+    actionPopup.handleInput(mappedInput, [this] {
+      nextRefreshMode = HalDisplay::FAST_REFRESH;
+      requestUpdate();
+    });
+    return;
+  }
+
+  if (pendingOp != PendingOp::None) {
+    executePendingOp();
     return;
   }
 
@@ -225,6 +381,19 @@ void DashboardActivity::loop() {
     }
 
     diagTapCount = 0u;
+    if (currentPage >= 1u && currentPage <= dashboard::MAX_PAGES) {
+      const dashboard::InteractiveRegion* hit =
+          dashboard::hitTestRegions(boardRegions.pages[static_cast<size_t>(currentPage - 1u)], tapX, tapY);
+      if (hit) {
+        if (hit->action == dashboard::RegionAction::Refresh) {
+          pendingOp = PendingOp::Refresh;
+        } else if (hit->action == dashboard::RegionAction::ReminderDone) {
+          showConfirmReminder(*hit);
+        }
+        return;
+      }
+    }
+
     if (tapX < screenW / 3) {
       selectPage(dashboard::prevPage(currentPage, boardState.pageCount));
       return;
@@ -247,9 +416,10 @@ void DashboardActivity::loop() {
   }
 }
 
-bool DashboardActivity::drawPageToRenderer(GfxRenderer& renderer, const dashboard::BoardState& boardState,
-                                           const uint8_t currentPage, const HalDisplay::RefreshMode refreshMode,
-                                           const bool failClosedOnMissingBmp) {
+namespace {
+
+bool composePageToRenderer(GfxRenderer& renderer, const dashboard::BoardState& boardState, const uint8_t currentPage,
+                           const bool failClosedOnMissingBmp) {
   // Keep dashboard BMP and 24 px indicator bar in consistent normal polarity
   // even when reader Night Mode is active.
   display.setInverted(false);
@@ -327,6 +497,18 @@ bool DashboardActivity::drawPageToRenderer(GfxRenderer& renderer, const dashboar
   }
 
   renderPageIndicator(renderer, currentPage, boardState.pageCount);
+  return paintedBmp;
+}
+
+}  // namespace
+
+bool DashboardActivity::drawPageToRenderer(GfxRenderer& renderer, const dashboard::BoardState& boardState,
+                                           const uint8_t currentPage, const HalDisplay::RefreshMode refreshMode,
+                                           const bool failClosedOnMissingBmp) {
+  const bool paintedBmp = composePageToRenderer(renderer, boardState, currentPage, failClosedOnMissingBmp);
+  if (!paintedBmp && failClosedOnMissingBmp) {
+    return false;
+  }
   renderer.displayBuffer(refreshMode);
   return paintedBmp;
 }
@@ -334,7 +516,17 @@ bool DashboardActivity::drawPageToRenderer(GfxRenderer& renderer, const dashboar
 void DashboardActivity::render(RenderLock&&) {
   const HalDisplay::RefreshMode mode = nextRefreshMode;
   nextRefreshMode = HalDisplay::FAST_REFRESH;
-  drawPageToRenderer(renderer, boardState, currentPage, mode);
+  composePageToRenderer(renderer, boardState, currentPage, false);
+  if (!statusOverlay.empty()) {
+    GUI.drawPopup(renderer, statusOverlay.c_str());
+    return;
+  }
+  if (actionPopup.isActive()) {
+    actionPopup.render(renderer);
+    renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+    return;
+  }
+  renderer.displayBuffer(mode);
 }
 
 #endif  // CROSSPOINT_DASHBOARD_UI_ENABLED

@@ -22,6 +22,9 @@ inline constexpr uint8_t MIN_FULL_REFRESH_EVERY = 1u;
 inline constexpr uint8_t MAX_FULL_REFRESH_EVERY = 50u;
 inline constexpr uint8_t MAX_PAGES = 16u;
 inline constexpr int INDICATOR_BAR_HEIGHT = 24;
+inline constexpr size_t MAX_PAGE_REGIONS = 24u;
+inline constexpr size_t MAX_REGION_LABEL_LEN = 96u;
+inline constexpr size_t MAX_REGION_TITLE_LEN = 64u;
 
 inline constexpr size_t MAX_BMP_BYTES = 128u * 1024u;
 inline constexpr int EXPECTED_BMP_WIDTH = 480;
@@ -114,6 +117,71 @@ struct BoardState {
   std::array<std::string, MAX_PAGES> etags;
   std::array<std::string, MAX_PAGES> titles;
 };
+
+enum class RegionAction : uint8_t {
+  None = 0,
+  Refresh = 1,
+  ReminderDone = 2,
+};
+
+inline const char* regionActionToString(const RegionAction action) {
+  switch (action) {
+    case RegionAction::Refresh:
+      return "refresh";
+    case RegionAction::ReminderDone:
+      return "reminder_done";
+    case RegionAction::None:
+    default:
+      return "none";
+  }
+}
+
+inline RegionAction parseRegionAction(const std::string_view raw) {
+  if (raw == "refresh") return RegionAction::Refresh;
+  if (raw == "reminder_done") return RegionAction::ReminderDone;
+  return RegionAction::None;
+}
+
+struct InteractiveRegion {
+  RegionAction action = RegionAction::None;
+  int16_t x = 0;
+  int16_t y = 0;
+  int16_t w = 0;
+  int16_t h = 0;
+  int32_t reminderId = 0;
+  int32_t occurrenceId = 0;
+  std::string label;
+  std::string confirmTitle;
+};
+
+struct BoardRegions {
+  std::array<std::vector<InteractiveRegion>, MAX_PAGES> pages;
+};
+
+inline bool isValidRegion(const InteractiveRegion& region) {
+  if (region.action == RegionAction::None || region.w <= 0 || region.h <= 0) {
+    return false;
+  }
+  if (region.action == RegionAction::ReminderDone) {
+    return region.reminderId > 0 && region.occurrenceId > 0;
+  }
+  return true;
+}
+
+inline const InteractiveRegion* hitTestRegions(const std::vector<InteractiveRegion>& regions, const int tapX,
+                                               const int tapY) {
+  for (const auto& r : regions) {
+    if (!isValidRegion(r)) continue;
+    const int x0 = static_cast<int>(r.x);
+    const int y0 = static_cast<int>(r.y);
+    const int x1 = x0 + static_cast<int>(r.w);
+    const int y1 = y0 + static_cast<int>(r.h);
+    if (tapX >= x0 && tapX < x1 && tapY >= y0 && tapY < y1) {
+      return &r;
+    }
+  }
+  return nullptr;
+}
 
 inline uint32_t clampIntervalSeconds(const uint64_t rawSeconds) {
   if (rawSeconds == 0) return DEFAULT_INTERVAL_SECONDS;
@@ -208,12 +276,20 @@ inline std::string appendBoardPath(std::string_view baseUrl, const std::string_v
   return out;
 }
 
+inline std::string appendQueryParam(std::string url, const std::string_view param) {
+  if (url.empty() || param.empty()) return url;
+  url.push_back(url.find('?') == std::string::npos ? '?' : '&');
+  url.append(param);
+  return url;
+}
+
 inline std::string appendOrientationQuery(std::string url, const Orientation configOrientation) {
   if (url.empty()) return url;
   if (configOrientation == Orientation::Portrait) {
-    url.append("?orientation=portrait");
-  } else if (configOrientation == Orientation::Landscape) {
-    url.append("?orientation=landscape");
+    return appendQueryParam(std::move(url), "orientation=portrait");
+  }
+  if (configOrientation == Orientation::Landscape) {
+    return appendQueryParam(std::move(url), "orientation=landscape");
   }
   return url;
 }
@@ -222,11 +298,32 @@ inline std::string buildTestBmpUrl(const std::string_view baseUrl) {
   return appendBoardPath(baseUrl, "/api/v1/board/test.bmp");
 }
 
-inline std::string buildMetaUrl(const std::string_view baseUrl, const Orientation configOrientation) {
-  return appendOrientationQuery(appendBoardPath(baseUrl, "/api/v1/board/meta"), configOrientation);
+inline std::string buildMetaUrl(const std::string_view baseUrl, const Orientation configOrientation,
+                                const bool force = false) {
+  std::string url = appendOrientationQuery(appendBoardPath(baseUrl, "/api/v1/board/meta"), configOrientation);
+  if (force && !url.empty()) {
+    url = appendQueryParam(std::move(url), "force=1");
+  }
+  return url;
 }
 
-inline std::string buildMetaUrl(const std::string_view baseUrl) { return buildMetaUrl(baseUrl, Orientation::Auto); }
+inline std::string buildMetaUrl(const std::string_view baseUrl) {
+  return buildMetaUrl(baseUrl, Orientation::Auto, false);
+}
+
+inline std::string buildActionUrl(const std::string_view baseUrl) {
+  return appendBoardPath(baseUrl, "/api/v1/board/action");
+}
+
+inline std::string buildReminderDonePayload(const int32_t reminderId, const int32_t occurrenceId) {
+  if (reminderId <= 0 || occurrenceId <= 0) return {};
+  char buf[96];
+  const int written =
+      std::snprintf(buf, sizeof(buf), "{\"action\":\"reminder_done\",\"reminder_id\":%ld,\"occurrence_id\":%ld}",
+                    static_cast<long>(reminderId), static_cast<long>(occurrenceId));
+  if (written <= 0 || static_cast<size_t>(written) >= sizeof(buf)) return {};
+  return std::string(buf, static_cast<size_t>(written));
+}
 
 inline std::string buildPageBmpUrl(const std::string_view baseUrl, const uint8_t pageNum,
                                    const Orientation configOrientation) {

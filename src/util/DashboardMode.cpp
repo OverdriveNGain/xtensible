@@ -31,10 +31,13 @@
 namespace dashboard {
 namespace {
 
-constexpr size_t MAX_META_BODY_BYTES = 16u * 1024u;
+constexpr size_t MAX_META_BODY_BYTES = 24u * 1024u;
+constexpr size_t MAX_ACTION_BODY_BYTES = 4u * 1024u;
 constexpr size_t MAX_WAKE_LOG_BYTES = 256u * 1024u;
 constexpr unsigned long SYNC_NETWORK_BUDGET_MS = 25000UL;
 constexpr uint64_t HANG_WATCHDOG_US = 45ULL * 1000000ULL;
+
+WifiJoinFn gInteractiveWifiJoiner = nullptr;
 
 const char* wakeupReasonToString(const HalGPIO::WakeupReason reason) {
   switch (reason) {
@@ -53,6 +56,13 @@ const char* wakeupReasonToString(const HalGPIO::WakeupReason reason) {
 }
 
 const char* currentPowerSource(const HalGPIO& halGpio) { return halGpio.isUsbConnected() ? "usb" : "battery"; }
+
+int16_t readWifiRssi() {
+  const auto raw = WiFi.RSSI();
+  // NOLINTNEXTLINE(bugprone-signed-char-misuse) -- ESP32 WiFi.RSSI() returns signed dBm in int8_t
+  const int rssi = static_cast<int>(raw);
+  return (rssi < -127 || rssi > 0) ? 0 : static_cast<int16_t>(rssi);
+}
 
 constexpr uint32_t DASHBOARD_RTC_MAGIC = 0x44415334u;  // 'DAS4'
 
@@ -256,7 +266,49 @@ struct MetaInfo {
   std::string nextPageAt;
   std::array<std::string, MAX_PAGES> inlineEtags;
   std::array<std::string, MAX_PAGES> titles;
+  BoardRegions regions;
 };
+
+void parsePageRegionsArray(const JsonArrayConst regionsArr, std::vector<InteractiveRegion>& outList) {
+  outList.clear();
+  if (regionsArr.isNull()) return;
+  for (const JsonVariantConst entry : regionsArr) {
+    if (outList.size() >= MAX_PAGE_REGIONS) break;
+    if (!entry.is<JsonObjectConst>()) continue;
+    const JsonObjectConst rObj = entry.as<JsonObjectConst>();
+    InteractiveRegion r;
+    const char* rawAction = rObj["action"].is<const char*>() ? rObj["action"].as<const char*>() : "";
+    r.action = parseRegionAction(rawAction ? rawAction : "");
+    if (rObj["x"].is<int>()) r.x = static_cast<int16_t>(std::clamp(rObj["x"].as<int>(), -32768, 32767));
+    if (rObj["y"].is<int>()) r.y = static_cast<int16_t>(std::clamp(rObj["y"].as<int>(), -32768, 32767));
+    if (rObj["w"].is<int>()) r.w = static_cast<int16_t>(std::clamp(rObj["w"].as<int>(), -32768, 32767));
+    if (rObj["h"].is<int>()) r.h = static_cast<int16_t>(std::clamp(rObj["h"].as<int>(), -32768, 32767));
+    if (rObj["reminder_id"].is<int32_t>()) {
+      r.reminderId = rObj["reminder_id"].as<int32_t>();
+    } else if (rObj["reminderId"].is<int32_t>()) {
+      r.reminderId = rObj["reminderId"].as<int32_t>();
+    }
+    if (rObj["occurrence_id"].is<int32_t>()) {
+      r.occurrenceId = rObj["occurrence_id"].as<int32_t>();
+    } else if (rObj["occurrenceId"].is<int32_t>()) {
+      r.occurrenceId = rObj["occurrenceId"].as<int32_t>();
+    }
+    const char* rawLabel = rObj["label"].is<const char*>() ? rObj["label"].as<const char*>() : "";
+    if (rawLabel && rawLabel[0] != '\0') {
+      r.label = sanitizeHeaderValue(rawLabel, MAX_REGION_LABEL_LEN);
+    }
+    const char* rawConfirm =
+        rObj["confirm_title"].is<const char*>()
+            ? rObj["confirm_title"].as<const char*>()
+            : (rObj["confirmTitle"].is<const char*>() ? rObj["confirmTitle"].as<const char*>() : "");
+    if (rawConfirm && rawConfirm[0] != '\0') {
+      r.confirmTitle = sanitizeHeaderValue(rawConfirm, MAX_REGION_TITLE_LEN);
+    }
+    if (isValidRegion(r)) {
+      outList.push_back(std::move(r));
+    }
+  }
+}
 
 bool parseMetaPayload(const std::string& body, MetaInfo& out) {
   out = MetaInfo{};
@@ -282,6 +334,7 @@ bool parseMetaPayload(const std::string& body, MetaInfo& out) {
         if (rawTitle && rawTitle[0] != '\0') {
           out.titles[idx] = sanitizeHeaderValue(rawTitle, 64u);
         }
+        parsePageRegionsArray(obj["regions"].as<JsonArrayConst>(), out.regions.pages[idx]);
       }
       ++idx;
     }
@@ -476,38 +529,16 @@ bool downloadSinglePage(freeink::SecureHttpClient& http, const Config& cfg, cons
   return true;
 }
 
-bool syncBoardFromServer(const WifiJoinFn joinWifi, WakeLogEntry& logEntry, char* reasonBuf, const size_t reasonBufSize,
-                         BoardState& outState, uint32_t& outSleepSeconds) {
-  const Config& cfg = getConfig();
-  outSleepSeconds = resolveSleepSeconds(cfg);
-
-  const std::string metaUrl = buildMetaUrl(cfg.baseUrl, cfg.orientation);
-  if (metaUrl.empty() || !joinWifi) {
-    logEntry.wifiResult = "skip_cfg";
+template <typename AbortFn>
+bool syncBoardOverHttp(freeink::SecureHttpClient& http, const Config& cfg, const int16_t wifiRssi,
+                       const char* wakeCause, const bool forceRefresh, const unsigned long netDeadlineMs,
+                       const AbortFn& shouldAbort, WakeLogEntry& logEntry, char* reasonBuf, const size_t reasonBufSize,
+                       BoardState& outState, BoardRegions& outRegions, uint32_t& outSleepSeconds) {
+  const std::string metaUrl = buildMetaUrl(cfg.baseUrl, cfg.orientation, forceRefresh);
+  if (metaUrl.empty()) {
     logEntry.panelAction = "skipped(cfg)";
     return false;
   }
-
-  if (!Storage.ensureDirectoryExists(BOARD_DIR)) {
-    logEntry.wifiResult = "skip";
-    logEntry.panelAction = "skipped(sd)";
-    return false;
-  }
-
-  ScopedWifiTeardown wifiTeardown;
-
-  const unsigned long netStartMs = millis();
-  const unsigned long netDeadlineMs = netStartMs + SYNC_NETWORK_BUDGET_MS;
-  const bool joined = joinWifi(netDeadlineMs);
-  logEntry.wifiMs = millis() - netStartMs;
-  if (!joined) {
-    logEntry.wifiResult = "fail";
-    logEntry.panelAction = "skipped(wifi)";
-    return false;
-  }
-  logEntry.wifiResult = "ok";
-  const int32_t rawRssi = WiFi.RSSI();
-  const int16_t wifiRssi = (rawRssi < -127 || rawRssi > 0) ? 0 : static_cast<int16_t>(rawRssi);
 
   auto prevState = makeUniqueNoThrow<BoardState>();
   if (!prevState) {
@@ -516,25 +547,6 @@ bool syncBoardFromServer(const WifiJoinFn joinWifi, WakeLogEntry& logEntry, char
     return false;
   }
   const bool hadPrevState = loadBoardState(*prevState);
-
-  WifiPowerSaveGuard psGuard;
-  auto httpPtr = makeUniqueNoThrow<freeink::SecureHttpClient>();
-  if (!httpPtr) {
-    LOG_ERR("DASH", "OOM: SecureHttpClient (%zu bytes)", sizeof(freeink::SecureHttpClient));
-    logEntry.panelAction = "skipped(oom)";
-    return false;
-  }
-
-  freeink::SecureHttpClient& http = *httpPtr;
-  http.setUserAgent("CrossPoint-Dashboard");
-  http.setInsecure();
-  http.setReserveFullRecord(true);
-  http.setReuse(true);
-
-  const auto shouldAbort = [netDeadlineMs]() {
-    resetTaskWatchdogIfSubscribed();
-    return static_cast<long>(millis() - netDeadlineMs) >= 0;
-  };
 
   const long remaining = static_cast<long>(netDeadlineMs - millis());
   if (remaining <= 0) {
@@ -582,7 +594,7 @@ bool syncBoardFromServer(const WifiJoinFn joinWifi, WakeLogEntry& logEntry, char
     return false;
   }
   if (metaStatus < 0) {
-    logEntry.panelAction = http.aborted() ? "skipped(timeout)" : "skipped(net)";
+    logEntry.panelAction = (http.aborted() || shouldAbort()) ? "skipped(timeout)" : "skipped(net)";
     http.end();
     return false;
   }
@@ -635,7 +647,7 @@ bool syncBoardFromServer(const WifiJoinFn joinWifi, WakeLogEntry& logEntry, char
   nextState->nextPageAt = meta->nextPageAt;
   nextState->orientation = meta->orientation;
   nextState->lastWifiRssi = wifiRssi;
-  nextState->lastWakeCause = "timer";
+  nextState->lastWakeCause = wakeCause ? wakeCause : "timer";
   nextState->titles = meta->titles;
 
   const char* failReason = "skipped(net)";
@@ -685,16 +697,355 @@ bool syncBoardFromServer(const WifiJoinFn joinWifi, WakeLogEntry& logEntry, char
   nextState->lastSyncEpoch = syncEpoch;
   nextState->lastSyncTime = syncTs;
 
-  if (!saveBoardState(*nextState) || !hasValidCachedPage(nextState->showPage, meta->orientation)) {
+  if (!saveBoardState(*nextState) || !saveBoardRegions(meta->regions) ||
+      !hasValidCachedPage(nextState->showPage, meta->orientation)) {
     logEntry.panelAction = "skipped(sd)";
     return false;
   }
 
   outState = std::move(*nextState);
+  outRegions = std::move(meta->regions);
   return true;
 }
 
+bool syncBoardFromServer(const WifiJoinFn joinWifi, WakeLogEntry& logEntry, char* reasonBuf, const size_t reasonBufSize,
+                         BoardState& outState, uint32_t& outSleepSeconds) {
+  const Config& cfg = getConfig();
+  outSleepSeconds = resolveSleepSeconds(cfg);
+
+  const std::string metaUrl = buildMetaUrl(cfg.baseUrl, cfg.orientation);
+  if (metaUrl.empty() || !joinWifi) {
+    logEntry.wifiResult = "skip_cfg";
+    logEntry.panelAction = "skipped(cfg)";
+    return false;
+  }
+
+  if (!Storage.ensureDirectoryExists(BOARD_DIR)) {
+    logEntry.wifiResult = "skip";
+    logEntry.panelAction = "skipped(sd)";
+    return false;
+  }
+
+  ScopedWifiTeardown wifiTeardown;
+
+  const unsigned long netStartMs = millis();
+  const unsigned long netDeadlineMs = netStartMs + SYNC_NETWORK_BUDGET_MS;
+  const bool joined = joinWifi(netDeadlineMs);
+  logEntry.wifiMs = millis() - netStartMs;
+  if (!joined) {
+    logEntry.wifiResult = "fail";
+    logEntry.panelAction = "skipped(wifi)";
+    return false;
+  }
+  logEntry.wifiResult = "ok";
+  const int16_t wifiRssi = readWifiRssi();
+
+  WifiPowerSaveGuard psGuard;
+  auto httpPtr = makeUniqueNoThrow<freeink::SecureHttpClient>();
+  if (!httpPtr) {
+    LOG_ERR("DASH", "OOM: SecureHttpClient (%zu bytes)", sizeof(freeink::SecureHttpClient));
+    logEntry.panelAction = "skipped(oom)";
+    return false;
+  }
+
+  freeink::SecureHttpClient& http = *httpPtr;
+  http.setUserAgent("CrossPoint-Dashboard");
+  http.setInsecure();
+  http.setReserveFullRecord(true);
+  http.setReuse(true);
+
+  const auto shouldAbort = [netDeadlineMs]() {
+    resetTaskWatchdogIfSubscribed();
+    return static_cast<long>(millis() - netDeadlineMs) >= 0;
+  };
+
+  auto regions = makeUniqueNoThrow<BoardRegions>();
+  if (!regions) {
+    LOG_ERR("DASH", "OOM: BoardRegions (%zu bytes)", sizeof(BoardRegions));
+    logEntry.panelAction = "skipped(oom)";
+    return false;
+  }
+
+  return syncBoardOverHttp(http, cfg, wifiRssi, "timer", /*forceRefresh=*/false, netDeadlineMs, shouldAbort, logEntry,
+                           reasonBuf, reasonBufSize, outState, *regions, outSleepSeconds);
+}
+
+InteractiveResultStatus mapSyncFailureToInteractive(const char* panelAction) {
+  if (!panelAction) return InteractiveResultStatus::ServerError;
+  if (std::strcmp(panelAction, "skipped(cfg)") == 0) return InteractiveResultStatus::ConfigError;
+  if (std::strcmp(panelAction, "skipped(wifi)") == 0) return InteractiveResultStatus::WifiFailed;
+  if (std::strcmp(panelAction, "skipped(401)") == 0) return InteractiveResultStatus::AuthFailed;
+  if (std::strcmp(panelAction, "skipped(timeout)") == 0) return InteractiveResultStatus::Timeout;
+  if (std::strcmp(panelAction, "skipped(sd)") == 0) return InteractiveResultStatus::StorageError;
+  if (std::strcmp(panelAction, "skipped(oom)") == 0) return InteractiveResultStatus::Oom;
+  return InteractiveResultStatus::ServerError;
+}
+
+bool parseActionStatusIsAlreadyDone(const std::string& body) {
+  if (body.empty()) return false;
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) return false;
+  const char* st = doc["status"].is<const char*>() ? doc["status"].as<const char*>() : "";
+  return st && std::strcmp(st, "already_done") == 0;
+}
+
 }  // namespace
+
+void setInteractiveWifiJoiner(const WifiJoinFn joinWifi) { gInteractiveWifiJoiner = joinWifi; }
+
+InteractiveResult runInteractiveRefresh(BoardState& outState, BoardRegions& outRegions) {
+  initRtcStateIfInvalid();
+  reloadConfig();
+  const Config& cfg = getConfig();
+  const unsigned long startMs = millis();
+
+  char ts[28];
+  formatUtcTimestamp(ts, sizeof(ts));
+
+  WakeLogEntry logEntry;
+  logEntry.timestamp = ts;
+  logEntry.wakeCause = "refresh";
+  logEntry.powerSource = currentPowerSource(gpio);
+  logEntry.refreshMode = "none";
+
+  uint16_t bat = 0;
+  const bool batValid = powerManager.readBatteryPercentage(bat);
+  logEntry.batteryValid = batValid;
+  logEntry.batteryPercent = bat;
+  if (batValid && rtcState.lastBatteryPercent >= 0) {
+    logEntry.hasBatteryDrop = true;
+    logEntry.batteryDropPercent = static_cast<int>(rtcState.lastBatteryPercent) - static_cast<int>(bat);
+  }
+  if (batValid) {
+    rtcState.lastBatteryPercent = static_cast<int16_t>(bat);
+  }
+
+  InteractiveResult result;
+  uint32_t nextSleepSeconds = resolveSleepSeconds(cfg);
+  char reasonBuf[40] = {};
+
+  const std::string metaUrl = buildMetaUrl(cfg.baseUrl, cfg.orientation, true);
+  if (metaUrl.empty() || !gInteractiveWifiJoiner) {
+    logEntry.wifiResult = "skip_cfg";
+    logEntry.panelAction = "skipped(cfg)";
+    result.status = InteractiveResultStatus::ConfigError;
+  } else if (!Storage.ensureDirectoryExists(BOARD_DIR)) {
+    logEntry.wifiResult = "skip";
+    logEntry.panelAction = "skipped(sd)";
+    result.status = InteractiveResultStatus::StorageError;
+  } else {
+    ScopedWifiTeardown wifiTeardown;
+    const unsigned long netStartMs = millis();
+    const unsigned long netDeadlineMs = netStartMs + SYNC_NETWORK_BUDGET_MS;
+    const bool joined = gInteractiveWifiJoiner(netDeadlineMs);
+    logEntry.wifiMs = millis() - netStartMs;
+    if (!joined) {
+      logEntry.wifiResult = "fail";
+      logEntry.panelAction = "skipped(wifi)";
+      result.status = InteractiveResultStatus::WifiFailed;
+    } else {
+      logEntry.wifiResult = "ok";
+      const int16_t wifiRssi = readWifiRssi();
+
+      WifiPowerSaveGuard psGuard;
+      auto httpPtr = makeUniqueNoThrow<freeink::SecureHttpClient>();
+      if (!httpPtr) {
+        logEntry.panelAction = "skipped(oom)";
+        result.status = InteractiveResultStatus::Oom;
+      } else {
+        freeink::SecureHttpClient& http = *httpPtr;
+        http.setUserAgent("CrossPoint-Dashboard");
+        http.setInsecure();
+        http.setReserveFullRecord(true);
+        http.setReuse(true);
+        const auto shouldAbort = [netDeadlineMs]() {
+          resetTaskWatchdogIfSubscribed();
+          return static_cast<long>(millis() - netDeadlineMs) >= 0;
+        };
+        if (syncBoardOverHttp(http, cfg, wifiRssi, "interactive_refresh", /*forceRefresh=*/true, netDeadlineMs,
+                              shouldAbort, logEntry, reasonBuf, sizeof(reasonBuf), outState, outRegions,
+                              nextSleepSeconds)) {
+          logEntry.refreshMode = "full";
+          logEntry.panelAction = "refreshed";
+          result.status = InteractiveResultStatus::Ok;
+          result.httpStatus = 200;
+        } else {
+          result.status = mapSyncFailureToInteractive(logEntry.panelAction);
+          result.httpStatus = logEntry.httpStatus;
+        }
+      }
+    }
+  }
+
+  logEntry.sleepSeconds = nextSleepSeconds;
+  logEntry.totalMs = millis() - startMs;
+  logCycleResult(logEntry, /*writeToSd=*/true);
+  rtcState.lastIntervalSeconds = nextSleepSeconds;
+  return result;
+}
+
+InteractiveResult runInteractiveCompleteReminder(const int32_t reminderId, const int32_t occurrenceId,
+                                                 BoardState& outState, BoardRegions& outRegions) {
+  initRtcStateIfInvalid();
+  reloadConfig();
+  const Config& cfg = getConfig();
+  const unsigned long startMs = millis();
+
+  char ts[28];
+  formatUtcTimestamp(ts, sizeof(ts));
+
+  WakeLogEntry logEntry;
+  logEntry.timestamp = ts;
+  logEntry.wakeCause = "action";
+  logEntry.powerSource = currentPowerSource(gpio);
+  logEntry.refreshMode = "none";
+
+  uint16_t bat = 0;
+  const bool batValid = powerManager.readBatteryPercentage(bat);
+  logEntry.batteryValid = batValid;
+  logEntry.batteryPercent = bat;
+  if (batValid && rtcState.lastBatteryPercent >= 0) {
+    logEntry.hasBatteryDrop = true;
+    logEntry.batteryDropPercent = static_cast<int>(rtcState.lastBatteryPercent) - static_cast<int>(bat);
+  }
+  if (batValid) {
+    rtcState.lastBatteryPercent = static_cast<int16_t>(bat);
+  }
+
+  InteractiveResult result;
+  uint32_t nextSleepSeconds = resolveSleepSeconds(cfg);
+  char reasonBuf[40] = {};
+
+  const std::string actionUrl = buildActionUrl(cfg.baseUrl);
+  const std::string payload = buildReminderDonePayload(reminderId, occurrenceId);
+  if (actionUrl.empty() || payload.empty() || !gInteractiveWifiJoiner) {
+    logEntry.wifiResult = "skip_cfg";
+    logEntry.panelAction = "skipped(cfg)";
+    result.status = InteractiveResultStatus::ConfigError;
+  } else if (!Storage.ensureDirectoryExists(BOARD_DIR)) {
+    logEntry.wifiResult = "skip";
+    logEntry.panelAction = "skipped(sd)";
+    result.status = InteractiveResultStatus::StorageError;
+  } else {
+    ScopedWifiTeardown wifiTeardown;
+    const unsigned long netStartMs = millis();
+    const unsigned long netDeadlineMs = netStartMs + SYNC_NETWORK_BUDGET_MS;
+    const bool joined = gInteractiveWifiJoiner(netDeadlineMs);
+    logEntry.wifiMs = millis() - netStartMs;
+    if (!joined) {
+      logEntry.wifiResult = "fail";
+      logEntry.panelAction = "skipped(wifi)";
+      result.status = InteractiveResultStatus::WifiFailed;
+    } else {
+      logEntry.wifiResult = "ok";
+      const int16_t wifiRssi = readWifiRssi();
+
+      WifiPowerSaveGuard psGuard;
+      auto httpPtr = makeUniqueNoThrow<freeink::SecureHttpClient>();
+      if (!httpPtr) {
+        logEntry.panelAction = "skipped(oom)";
+        result.status = InteractiveResultStatus::Oom;
+      } else {
+        freeink::SecureHttpClient& http = *httpPtr;
+        http.setUserAgent("CrossPoint-Dashboard");
+        http.setInsecure();
+        http.setReserveFullRecord(true);
+        http.setReuse(true);
+        const auto shouldAbort = [netDeadlineMs]() {
+          resetTaskWatchdogIfSubscribed();
+          return static_cast<long>(millis() - netDeadlineMs) >= 0;
+        };
+
+        const long remaining = static_cast<long>(netDeadlineMs - millis());
+        if (remaining <= 0) {
+          logEntry.panelAction = "skipped(timeout)";
+          result.status = InteractiveResultStatus::Timeout;
+        } else if (!http.begin(actionUrl)) {
+          logEntry.panelAction = "skipped(cfg)";
+          result.status = InteractiveResultStatus::ConfigError;
+        } else {
+          http.setTimeout(static_cast<uint32_t>(remaining));
+          if (!http.connect(shouldAbort)) {
+            logEntry.httpStatus = -1;
+            const bool timedOut = http.aborted() || shouldAbort();
+            logEntry.panelAction = timedOut ? "skipped(timeout)" : "skipped(net)";
+            result.status = timedOut ? InteractiveResultStatus::Timeout : InteractiveResultStatus::ServerError;
+            result.httpStatus = -1;
+            http.end();
+          } else {
+            http.addHeader("Content-Type", "application/json");
+            if (!cfg.token.empty()) {
+              http.addHeader("X-Board-Token", cfg.token);
+            }
+            std::string respBody;
+            respBody.reserve(256u);
+            bool overflow = false;
+            const int postStatus = http.sendRequest(
+                "POST", reinterpret_cast<const uint8_t*>(payload.data()), payload.size(),
+                [&](const uint8_t* data, const size_t len) {
+                  if (len > MAX_ACTION_BODY_BYTES || respBody.size() > MAX_ACTION_BODY_BYTES - len) {
+                    overflow = true;
+                    return false;
+                  }
+                  respBody.append(reinterpret_cast<const char*>(data), len);
+                  return true;
+                },
+                shouldAbort);
+
+            logEntry.httpStatus = postStatus;
+            logEntry.bytesReceived += respBody.size();
+            result.httpStatus = postStatus;
+
+            if (postStatus == 401) {
+              logEntry.panelAction = "skipped(401)";
+              result.status = InteractiveResultStatus::AuthFailed;
+              http.end();
+            } else if (postStatus < 0) {
+              const bool timedOut = http.aborted() || shouldAbort();
+              logEntry.panelAction = timedOut ? "skipped(timeout)" : "skipped(net)";
+              result.status = timedOut ? InteractiveResultStatus::Timeout : InteractiveResultStatus::ServerError;
+              http.end();
+            } else if (postStatus == 200 && !overflow) {
+              const bool alreadyDone = parseActionStatusIsAlreadyDone(respBody);
+              std::string().swap(respBody);
+              if (syncBoardOverHttp(http, cfg, wifiRssi, "interactive_action", /*forceRefresh=*/true, netDeadlineMs,
+                                    shouldAbort, logEntry, reasonBuf, sizeof(reasonBuf), outState, outRegions,
+                                    nextSleepSeconds)) {
+                logEntry.refreshMode = "full";
+                logEntry.panelAction = alreadyDone ? "already_done" : "action_done";
+                result.status = alreadyDone ? InteractiveResultStatus::AlreadyDone : InteractiveResultStatus::Ok;
+                result.httpStatus = 200;
+              } else {
+                result.status = mapSyncFailureToInteractive(logEntry.panelAction);
+                result.httpStatus = logEntry.httpStatus;
+              }
+            } else if (postStatus == 404 || postStatus == 409) {
+              std::string().swap(respBody);
+              // Refresh stale board pages so the UI reflects server state even on conflict.
+              syncBoardOverHttp(http, cfg, wifiRssi, "interactive_conflict", /*forceRefresh=*/true, netDeadlineMs,
+                                shouldAbort, logEntry, reasonBuf, sizeof(reasonBuf), outState, outRegions,
+                                nextSleepSeconds);
+              logEntry.panelAction = "conflict";
+              result.status = InteractiveResultStatus::Conflict;
+              result.httpStatus = postStatus;
+            } else {
+              std::snprintf(reasonBuf, sizeof(reasonBuf), "skipped(act_%d)", postStatus);
+              logEntry.panelAction = reasonBuf;
+              result.status = InteractiveResultStatus::ServerError;
+              http.end();
+            }
+          }
+        }
+      }
+    }
+  }
+
+  logEntry.sleepSeconds = nextSleepSeconds;
+  logEntry.totalMs = millis() - startMs;
+  logCycleResult(logEntry, /*writeToSd=*/true);
+  rtcState.lastIntervalSeconds = nextSleepSeconds;
+  return result;
+}
 
 void handleStorageFailureOnTimerWake(HalGPIO& gpio) {
   if (rtcState.magic != DASHBOARD_RTC_MAGIC || rtcState.armed == 0 || rtcState.wakeInProgress != 0 ||
