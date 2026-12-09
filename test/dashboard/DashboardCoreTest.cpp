@@ -338,9 +338,11 @@ TEST(DashboardCore, BuildsMetaPageUrlsAndBoardPaths) {
 TEST(DashboardCore, RegionActionParsingAndHitTesting) {
   EXPECT_EQ(dashboard::parseRegionAction("refresh"), dashboard::RegionAction::Refresh);
   EXPECT_EQ(dashboard::parseRegionAction("reminder_done"), dashboard::RegionAction::ReminderDone);
+  EXPECT_EQ(dashboard::parseRegionAction("navigate"), dashboard::RegionAction::Navigate);
   EXPECT_EQ(dashboard::parseRegionAction("unknown"), dashboard::RegionAction::None);
   EXPECT_STREQ(dashboard::regionActionToString(dashboard::RegionAction::Refresh), "refresh");
   EXPECT_STREQ(dashboard::regionActionToString(dashboard::RegionAction::ReminderDone), "reminder_done");
+  EXPECT_STREQ(dashboard::regionActionToString(dashboard::RegionAction::Navigate), "navigate");
   EXPECT_STREQ(dashboard::regionActionToString(dashboard::RegionAction::None), "none");
 
   dashboard::InteractiveRegion invalidDim;
@@ -393,6 +395,110 @@ TEST(DashboardCore, RegionActionParsingAndHitTesting) {
   EXPECT_EQ(hit2->reminderId, 12);
   EXPECT_EQ(hit2->occurrenceId, 42);
   EXPECT_EQ(dashboard::hitTestRegions(regions, 62, 181), nullptr);
+}
+
+TEST(DashboardCore, NavigateRegionCarriesAndValidatesPageTarget) {
+  // Page 3 "See all transactions" link.
+  dashboard::InteractiveRegion toDetail;
+  toDetail.action = dashboard::RegionAction::Navigate;
+  toDetail.x = 14;
+  toDetail.y = 538;
+  toDetail.w = 230;
+  toDetail.h = 48;
+  toDetail.pageTarget = "transactions_detail";
+  EXPECT_TRUE(dashboard::isValidRegion(toDetail));
+
+  // Page 5 back chevron.
+  dashboard::InteractiveRegion toSpending;
+  toSpending.action = dashboard::RegionAction::Navigate;
+  toSpending.x = 8;
+  toSpending.y = 11;
+  toSpending.w = 47;
+  toSpending.h = 66;
+  toSpending.pageTarget = "spending";
+  EXPECT_TRUE(dashboard::isValidRegion(toSpending));
+
+  // Missing target is rejected.
+  dashboard::InteractiveRegion missingTarget = toDetail;
+  missingTarget.pageTarget.clear();
+  EXPECT_FALSE(dashboard::isValidRegion(missingTarget));
+
+  // Unknown target is rejected.
+  dashboard::InteractiveRegion unknownTarget = toDetail;
+  unknownTarget.pageTarget = "settings";
+  EXPECT_FALSE(dashboard::isValidRegion(unknownTarget));
+
+  // Degenerate geometry is still rejected.
+  dashboard::InteractiveRegion noDims = toDetail;
+  noDims.w = 0;
+  EXPECT_FALSE(dashboard::isValidRegion(noDims));
+
+  // A dropped region never wins a hit test.
+  const std::vector<dashboard::InteractiveRegion> regions{missingTarget, unknownTarget, toSpending};
+  const auto* hit = dashboard::hitTestRegions(regions, 20, 20);
+  ASSERT_NE(hit, nullptr);
+  EXPECT_EQ(hit->action, dashboard::RegionAction::Navigate);
+  EXPECT_EQ(hit->pageTarget, "spending");
+}
+
+TEST(DashboardCore, BuildsNavigatePayload) {
+  EXPECT_EQ(dashboard::buildNavigatePayload("transactions_detail"),
+            "{\"action\":\"navigate\",\"page\":\"transactions_detail\"}");
+  EXPECT_EQ(dashboard::buildNavigatePayload("spending"), "{\"action\":\"navigate\",\"page\":\"spending\"}");
+
+  EXPECT_EQ(dashboard::buildNavigatePayload(""), "");
+  EXPECT_EQ(dashboard::buildNavigatePayload("unknown_page"), "");
+  EXPECT_EQ(dashboard::buildNavigatePayload("transactions_detail "), "");
+  EXPECT_EQ(dashboard::buildNavigatePayload("Transactions_Detail"), "");
+  EXPECT_EQ(dashboard::buildNavigatePayload(std::string(dashboard::MAX_NAV_TARGET_LEN + 1u, 'a')), "");
+}
+
+TEST(DashboardCore, ScheduledPageCountSkipsTapOnlyPages) {
+  std::array<bool, dashboard::MAX_PAGES> allScheduled{};
+  allScheduled.fill(true);
+  EXPECT_EQ(dashboard::countScheduledPages(allScheduled, 5), 5u);
+
+  // Meta lists five pages, page 5 is the tap-only detail page.
+  std::array<bool, dashboard::MAX_PAGES> detailPinned{};
+  detailPinned.fill(false);
+  detailPinned[0] = true;
+  detailPinned[1] = true;
+  detailPinned[2] = true;
+  detailPinned[3] = true;
+  EXPECT_EQ(dashboard::countScheduledPages(detailPinned, 5), 4u);
+
+  // Everything unscheduled falls back to the full range so swipes keep working.
+  std::array<bool, dashboard::MAX_PAGES> noneScheduled{};
+  EXPECT_EQ(dashboard::countScheduledPages(noneScheduled, 3), 3u);
+
+  EXPECT_EQ(dashboard::countScheduledPages(allScheduled, 0), 0u);
+
+  // Total above MAX_PAGES is clamped, never read past the flags array.
+  EXPECT_EQ(dashboard::countScheduledPages(allScheduled, 200), dashboard::MAX_PAGES);
+}
+
+TEST(DashboardCore, DisplayRangeIncludesTapOnlyPages) {
+  dashboard::BoardState state;
+  state.pageCount = 4;  // scheduled pages: swipe range
+  state.pageTotal = 5;  // includes the tap-only detail page
+  EXPECT_EQ(dashboard::displayPageCount(state), 5u);
+
+  // The server may show page 5 even though swipes stay in 1..4.
+  EXPECT_EQ(dashboard::clampPage(5, dashboard::displayPageCount(state)), 5u);
+  EXPECT_EQ(dashboard::clampPage(9, dashboard::displayPageCount(state)), 5u);
+  EXPECT_EQ(dashboard::nextPage(3, state.pageCount), 4u);
+  EXPECT_EQ(dashboard::nextPage(4, state.pageCount), 1u);
+
+  // State files written before pageTotal existed behave as before.
+  dashboard::BoardState legacy;
+  legacy.pageCount = 5;
+  EXPECT_EQ(dashboard::displayPageCount(legacy), 5u);
+
+  // pageTotal below pageCount never shrinks the display range.
+  dashboard::BoardState odd;
+  odd.pageCount = 6;
+  odd.pageTotal = 3;
+  EXPECT_EQ(dashboard::displayPageCount(odd), 6u);
 }
 
 TEST(DashboardCore, BuildsMetaForceAndActionUrls) {

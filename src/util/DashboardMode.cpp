@@ -233,7 +233,8 @@ struct ScopedWifiTeardown {
 };
 
 struct MetaInfo {
-  uint8_t pageCount = 0;
+  uint8_t pageCount = 0;  // scheduled pages: the swipe range
+  uint8_t pageTotal = 0;  // all pages listed in meta, including tap-only ones
   uint8_t showPage = 1;
   uint32_t nextWakeSeconds = 0;
   Orientation orientation = Orientation::Portrait;
@@ -271,6 +272,10 @@ void parsePageRegionsArray(const JsonArrayConst regionsArr, std::vector<Interact
     if (rawLabel && rawLabel[0] != '\0') {
       r.label = sanitizeHeaderValue(rawLabel, MAX_REGION_LABEL_LEN);
     }
+    const char* rawPage = rObj["page"].is<const char*>() ? rObj["page"].as<const char*>() : "";
+    if (rawPage && rawPage[0] != '\0') {
+      r.pageTarget = sanitizeHeaderValue(rawPage, MAX_NAV_TARGET_LEN);
+    }
     const char* rawConfirm =
         rObj["confirm_title"].is<const char*>()
             ? rObj["confirm_title"].as<const char*>()
@@ -295,6 +300,8 @@ bool parseMetaPayload(const std::string& body, MetaInfo& out) {
 
   const JsonArrayConst pages = doc["pages"].as<JsonArrayConst>();
   if (!pages.isNull()) {
+    std::array<bool, MAX_PAGES> scheduled{true, true, true, true, true, true, true, true,
+                                          true, true, true, true, true, true, true, true};
     size_t idx = 0;
     for (const JsonVariantConst entry : pages) {
       if (idx >= MAX_PAGES) break;
@@ -308,11 +315,17 @@ bool parseMetaPayload(const std::string& body, MetaInfo& out) {
         if (rawTitle && rawTitle[0] != '\0') {
           out.titles[idx] = sanitizeHeaderValue(rawTitle, 64u);
         }
+        // scheduled:false marks a tap-only page (the transactions detail page).
+        // Absent means scheduled, so older servers keep every page swipeable.
+        if (obj["scheduled"].is<bool>()) {
+          scheduled[idx] = obj["scheduled"].as<bool>();
+        }
         parsePageRegionsArray(obj["regions"].as<JsonArrayConst>(), out.regions.pages[idx]);
       }
       ++idx;
     }
-    out.pageCount = static_cast<uint8_t>(idx);
+    out.pageTotal = static_cast<uint8_t>(idx);
+    out.pageCount = countScheduledPages(scheduled, out.pageTotal);
   } else {
     int count = 0;
     if (doc["page_count"].is<int>()) {
@@ -321,11 +334,12 @@ bool parseMetaPayload(const std::string& body, MetaInfo& out) {
       count = doc["pageCount"].as<int>();
     }
     if (count > 0) {
-      out.pageCount = (count > static_cast<int>(MAX_PAGES)) ? MAX_PAGES : static_cast<uint8_t>(count);
+      out.pageTotal = (count > static_cast<int>(MAX_PAGES)) ? MAX_PAGES : static_cast<uint8_t>(count);
+      out.pageCount = out.pageTotal;
     }
   }
 
-  if (out.pageCount == 0u) {
+  if (out.pageCount == 0u || out.pageTotal == 0u) {
     return false;
   }
 
@@ -335,7 +349,7 @@ bool parseMetaPayload(const std::string& body, MetaInfo& out) {
   } else if (doc["showPage"].is<int>()) {
     rawShow = doc["showPage"].as<int>();
   }
-  out.showPage = clampPage(rawShow, out.pageCount);
+  out.showPage = clampPage(rawShow, out.pageTotal);
 
   if (doc["next_wake_seconds"].is<uint64_t>()) {
     const uint64_t rawWake = doc["next_wake_seconds"].as<uint64_t>();
@@ -612,9 +626,10 @@ bool syncBoardOverHttp(freeink::SecureHttpClient& http, const Config& cfg, const
     return false;
   }
   nextState->pageCount = meta->pageCount;
+  nextState->pageTotal = meta->pageTotal;
   nextState->showPage = meta->showPage;
   nextState->lastDisplayedPage =
-      (hadPrevState && prevState->lastDisplayedPage >= 1u && prevState->lastDisplayedPage <= meta->pageCount)
+      (hadPrevState && prevState->lastDisplayedPage >= 1u && prevState->lastDisplayedPage <= meta->pageTotal)
           ? prevState->lastDisplayedPage
           : meta->showPage;
   nextState->nextWakeSeconds = outSleepSeconds;
@@ -626,7 +641,7 @@ bool syncBoardOverHttp(freeink::SecureHttpClient& http, const Config& cfg, const
 
   const char* failReason = "skipped(net)";
 
-  for (uint8_t i = 0; i < meta->pageCount; ++i) {
+  for (uint8_t i = 0; i < meta->pageTotal; ++i) {
     const uint8_t pageNum = static_cast<uint8_t>(i + 1u);
     const std::string& prevEtag = hadPrevState ? prevState->etags[i] : std::string{};
     const std::string& inlineEtag = meta->inlineEtags[i];
@@ -658,7 +673,7 @@ bool syncBoardOverHttp(freeink::SecureHttpClient& http, const Config& cfg, const
 
   http.end();
 
-  for (uint8_t stale = static_cast<uint8_t>(meta->pageCount + 1u); stale <= MAX_PAGES; ++stale) {
+  for (uint8_t stale = static_cast<uint8_t>(meta->pageTotal + 1u); stale <= MAX_PAGES; ++stale) {
     char stalePath[48];
     if (buildPageFilePath(stale, stalePath, sizeof(stalePath)) && Storage.exists(stalePath)) {
       Storage.remove(stalePath);
@@ -858,8 +873,13 @@ InteractiveResult runInteractiveRefresh(BoardState& outState, BoardRegions& outR
   return result;
 }
 
-InteractiveResult runInteractiveCompleteReminder(const int32_t reminderId, const int32_t occurrenceId,
-                                                 BoardState& outState, BoardRegions& outRegions) {
+// Shared POST /action runner for tap actions. The navigate and reminder_done
+// paths differ only in the payload and the wake-log/status bookkeeping: both
+// post, then refetch meta with force=1 so the server's choice (pinned page or
+// updated reminder state) drives what gets painted. Any failure leaves the
+// current page on screen untouched and maps to the existing popup statuses.
+static InteractiveResult runInteractiveActionPayload(const std::string& payload, const bool isNavigate,
+                                                     BoardState& outState, BoardRegions& outRegions) {
   initRtcStateIfInvalid();
   reloadConfig();
   const Config& cfg = getConfig();
@@ -891,7 +911,6 @@ InteractiveResult runInteractiveCompleteReminder(const int32_t reminderId, const
   char reasonBuf[40] = {};
 
   const std::string actionUrl = buildActionUrl(cfg.baseUrl);
-  const std::string payload = buildReminderDonePayload(reminderId, occurrenceId);
   if (actionUrl.empty() || payload.empty() || !gInteractiveWifiJoiner) {
     logEntry.wifiResult = "skip_cfg";
     logEntry.panelAction = "skipped(cfg)";
@@ -980,14 +999,19 @@ InteractiveResult runInteractiveCompleteReminder(const int32_t reminderId, const
               result.status = timedOut ? InteractiveResultStatus::Timeout : InteractiveResultStatus::ServerError;
               http.end();
             } else if (postStatus == 200 && !overflow) {
-              const bool alreadyDone = parseActionStatusIsAlreadyDone(respBody);
+              const bool alreadyDone = !isNavigate && parseActionStatusIsAlreadyDone(respBody);
               std::string().swap(respBody);
               if (syncBoardOverHttp(http, cfg, wifiRssi, "interactive_action", /*forceRefresh=*/true, netDeadlineMs,
                                     shouldAbort, logEntry, reasonBuf, sizeof(reasonBuf), outState, outRegions,
                                     nextSleepSeconds)) {
                 logEntry.refreshMode = "full";
-                logEntry.panelAction = alreadyDone ? "already_done" : "action_done";
-                result.status = alreadyDone ? InteractiveResultStatus::AlreadyDone : InteractiveResultStatus::Ok;
+                if (isNavigate) {
+                  logEntry.panelAction = "navigated";
+                  result.status = InteractiveResultStatus::Ok;
+                } else {
+                  logEntry.panelAction = alreadyDone ? "already_done" : "action_done";
+                  result.status = alreadyDone ? InteractiveResultStatus::AlreadyDone : InteractiveResultStatus::Ok;
+                }
                 result.httpStatus = 200;
               } else {
                 result.status = mapSyncFailureToInteractive(logEntry.panelAction);
@@ -1019,6 +1043,17 @@ InteractiveResult runInteractiveCompleteReminder(const int32_t reminderId, const
   logCycleResult(logEntry, /*writeToSd=*/true);
   rtcState.lastIntervalSeconds = nextSleepSeconds;
   return result;
+}
+
+InteractiveResult runInteractiveCompleteReminder(const int32_t reminderId, const int32_t occurrenceId,
+                                                 BoardState& outState, BoardRegions& outRegions) {
+  return runInteractiveActionPayload(buildReminderDonePayload(reminderId, occurrenceId), /*isNavigate=*/false, outState,
+                                     outRegions);
+}
+
+InteractiveResult runInteractiveNavigate(const std::string_view pageTarget, BoardState& outState,
+                                         BoardRegions& outRegions) {
+  return runInteractiveActionPayload(buildNavigatePayload(pageTarget), /*isNavigate=*/true, outState, outRegions);
 }
 
 void handleStorageFailureOnTimerWake(HalGPIO& gpio) {

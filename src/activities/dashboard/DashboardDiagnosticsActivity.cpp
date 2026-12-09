@@ -109,7 +109,8 @@ void DashboardDiagnosticsActivity::collectDiagnostics() {
     char pageBuf[80];
     const uint8_t displayPage = (currentPage > 0u) ? currentPage : (hasState ? state.showPage : 0u);
     std::snprintf(pageBuf, sizeof(pageBuf), "Page: %u/%u (show=%u, full/%u)", static_cast<unsigned>(displayPage),
-                  static_cast<unsigned>(state.pageCount), static_cast<unsigned>(hasState ? state.showPage : 0u),
+                  static_cast<unsigned>(dashboard::displayPageCount(state)),
+                  static_cast<unsigned>(hasState ? state.showPage : 0u),
                   static_cast<unsigned>(dashboard::clampFullRefreshEvery(cfg.fullRefreshEvery)));
     rawLines.emplace_back(pageBuf);
   }
@@ -155,10 +156,10 @@ void DashboardDiagnosticsActivity::collectDiagnostics() {
   }
 
   rawLines.emplace_back("Page ETags:");
-  if (!hasState || state.pageCount == 0u) {
+  if (!hasState || dashboard::displayPageCount(state) == 0u) {
     rawLines.emplace_back("  (none cached)");
   } else {
-    for (uint8_t i = 0; i < state.pageCount && i < dashboard::MAX_PAGES; ++i) {
+    for (uint8_t i = 0; i < dashboard::displayPageCount(state) && i < dashboard::MAX_PAGES; ++i) {
       char etagBuf[160];
       const char* etag = state.etags[i].empty() ? "none" : state.etags[i].c_str();
       std::snprintf(etagBuf, sizeof(etagBuf), "  p%u: %s", static_cast<unsigned>(i + 1u), etag);

@@ -380,6 +380,13 @@ bool loadBoardState(BoardState& out) {
             if (count > static_cast<int>(MAX_PAGES)) count = static_cast<int>(MAX_PAGES);
             p->state->pageCount = static_cast<uint8_t>(count);
           }
+        } else if (p->key == "pageTotal" || p->key == "page_total") {
+          int count = 0;
+          if (parseIntChecked(v, len, count)) {
+            if (count < 0) count = 0;
+            if (count > static_cast<int>(MAX_PAGES)) count = static_cast<int>(MAX_PAGES);
+            p->state->pageTotal = static_cast<uint8_t>(count);
+          }
         } else if (p->key == "showPage" || p->key == "show_page") {
           parseIntChecked(v, len, p->rawShow);
         } else if (p->key == "lastDisplayedPage" || p->key == "last_displayed_page") {
@@ -436,25 +443,27 @@ bool loadBoardState(BoardState& out) {
     return false;
   }
 
-  out.showPage = clampPage(ctx.rawShow, out.pageCount);
-  out.lastDisplayedPage = clampPage((ctx.rawLast > 0) ? ctx.rawLast : static_cast<int>(out.showPage), out.pageCount);
+  if (out.pageTotal < out.pageCount) out.pageTotal = out.pageCount;
+  out.showPage = clampPage(ctx.rawShow, out.pageTotal);
+  out.lastDisplayedPage = clampPage((ctx.rawLast > 0) ? ctx.rawLast : static_cast<int>(out.showPage), out.pageTotal);
   return true;
 }
 
 bool saveBoardState(const BoardState& state) {
   const uint8_t count = std::min(state.pageCount, MAX_PAGES);
-  const uint8_t show = clampPage(state.showPage, count);
-  const uint8_t last = clampPage(state.lastDisplayedPage, count);
+  const uint8_t total = std::min(std::max(state.pageTotal, count), MAX_PAGES);
+  const uint8_t show = clampPage(state.showPage, total);
+  const uint8_t last = clampPage(state.lastDisplayedPage, total);
 
   std::string json;
   json.reserve(640u + static_cast<size_t>(count) * 128u);
   char hdrBuf[192];
   std::snprintf(hdrBuf, sizeof(hdrBuf),
-                "{\"pageCount\":%u,\"showPage\":%u,\"lastDisplayedPage\":%u,\"nextWakeSeconds\":%lu,"
+                "{\"pageCount\":%u,\"pageTotal\":%u,\"showPage\":%u,\"lastDisplayedPage\":%u,\"nextWakeSeconds\":%lu,"
                 "\"lastSyncEpoch\":%llu,\"lastWifiRssi\":%d,\"nextPageAt\":",
-                static_cast<unsigned>(count), static_cast<unsigned>(show), static_cast<unsigned>(last),
-                static_cast<unsigned long>(state.nextWakeSeconds), static_cast<unsigned long long>(state.lastSyncEpoch),
-                static_cast<int>(state.lastWifiRssi));
+                static_cast<unsigned>(count), static_cast<unsigned>(total), static_cast<unsigned>(show),
+                static_cast<unsigned>(last), static_cast<unsigned long>(state.nextWakeSeconds),
+                static_cast<unsigned long long>(state.lastSyncEpoch), static_cast<int>(state.lastWifiRssi));
   json.append(hdrBuf);
   appendJsonString(json, state.nextPageAt);
   json.append(",\"lastSyncTime\":");
@@ -510,6 +519,8 @@ bool loadBoardRegions(BoardRegions& out) {
           p->currentRegion.label = sanitizeHeaderValue(sv, MAX_REGION_LABEL_LEN);
         } else if (p->key == "confirmTitle" || p->key == "confirm_title") {
           p->currentRegion.confirmTitle = sanitizeHeaderValue(sv, MAX_REGION_TITLE_LEN);
+        } else if (p->key == "page") {
+          p->currentRegion.pageTarget = sanitizeHeaderValue(sv, MAX_NAV_TARGET_LEN);
         }
       },
       [](void* c, const char* v, const size_t len) {
@@ -625,6 +636,10 @@ bool saveBoardRegions(const BoardRegions& regions) {
         json.append(",\"confirm_title\":");
         appendJsonString(json, r.confirmTitle);
       }
+      if (!r.pageTarget.empty()) {
+        json.append(",\"page\":");
+        appendJsonString(json, r.pageTarget);
+      }
       json.push_back('}');
     }
     json.push_back(']');
@@ -636,10 +651,10 @@ bool saveBoardRegions(const BoardRegions& regions) {
 
 bool updateLastDisplayedPage(const uint8_t page) {
   auto state = makeUniqueNoThrow<BoardState>();
-  if (!state || !loadBoardState(*state) || state->pageCount == 0u) {
+  if (!state || !loadBoardState(*state) || displayPageCount(*state) == 0u) {
     return false;
   }
-  const uint8_t clamped = clampPage(page, state->pageCount);
+  const uint8_t clamped = clampPage(page, displayPageCount(*state));
   if (state->lastDisplayedPage == clamped) {
     return true;
   }

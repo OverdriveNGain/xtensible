@@ -53,6 +53,11 @@ InteractiveResult runInteractiveRefresh(BoardState& outState, BoardRegions& outR
 InteractiveResult runInteractiveCompleteReminder(int32_t reminderId, int32_t occurrenceId, BoardState& outState,
                                                  BoardRegions& outRegions);
 
+// POSTs {"action":"navigate","page":<pageTarget>} and refetches meta, so the
+// server's pinned show_page decides the next painted page. No client-side
+// routing: a failed post/refetch leaves the current page on screen.
+InteractiveResult runInteractiveNavigate(std::string_view pageTarget, BoardState& outState, BoardRegions& outRegions);
+
 // Fail-closed SD mount failure handler on a timer wake: logs and re-arms the
 // timer without touching the panel when a prior dashboard cycle armed the timer.
 void handleStorageFailureOnTimerWake(HalGPIO& gpio);

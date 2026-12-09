@@ -26,6 +26,9 @@ inline constexpr int INDICATOR_BAR_HEIGHT = 24;
 inline constexpr size_t MAX_PAGE_REGIONS = 24u;
 inline constexpr size_t MAX_REGION_LABEL_LEN = 96u;
 inline constexpr size_t MAX_REGION_TITLE_LEN = 64u;
+inline constexpr size_t MAX_NAV_TARGET_LEN = 32u;
+inline constexpr std::string_view NAV_TARGET_TRANSACTIONS_DETAIL = "transactions_detail";
+inline constexpr std::string_view NAV_TARGET_SPENDING = "spending";
 
 inline constexpr size_t MAX_BMP_BYTES = 128u * 1024u;
 inline constexpr int EXPECTED_BMP_WIDTH = 480;
@@ -110,7 +113,15 @@ struct Config {
 };
 
 struct BoardState {
+  // Pages the clock schedule rotates through: the swipe range. Pages whose meta
+  // entry has scheduled:false (the tap-only transactions detail page) are not
+  // counted here, so a swipe can never land on them.
   uint8_t pageCount = 0;
+  // Pages the server knows about (and that are cached on SD), including tap-only
+  // pages. This is the range a page number may take when the server picks it via
+  // meta.show_page. 0 means "same as pageCount" for state files written by older
+  // firmware.
+  uint8_t pageTotal = 0;
   uint8_t showPage = 1;
   uint8_t lastDisplayedPage = 1;
   uint32_t nextWakeSeconds = 0;
@@ -124,10 +135,17 @@ struct BoardState {
   std::array<std::string, MAX_PAGES> titles;
 };
 
+// Highest page number that may be displayed: every page the server listed, not
+// just the scheduled ones. Swipes still cycle pageCount only.
+inline uint8_t displayPageCount(const BoardState& state) {
+  return (state.pageTotal > state.pageCount) ? state.pageTotal : state.pageCount;
+}
+
 enum class RegionAction : uint8_t {
   None = 0,
   Refresh = 1,
   ReminderDone = 2,
+  Navigate = 3,
 };
 
 inline const char* regionActionToString(const RegionAction action) {
@@ -136,6 +154,8 @@ inline const char* regionActionToString(const RegionAction action) {
       return "refresh";
     case RegionAction::ReminderDone:
       return "reminder_done";
+    case RegionAction::Navigate:
+      return "navigate";
     case RegionAction::None:
     default:
       return "none";
@@ -145,7 +165,15 @@ inline const char* regionActionToString(const RegionAction action) {
 inline RegionAction parseRegionAction(const std::string_view raw) {
   if (raw == "refresh") return RegionAction::Refresh;
   if (raw == "reminder_done") return RegionAction::ReminderDone;
+  if (raw == "navigate") return RegionAction::Navigate;
   return RegionAction::None;
+}
+
+// Only the two targets the server resolves (page 3 -> detail page, page 5 ->
+// spending) are accepted; anything else is dropped at parse time so a bad board
+// cannot send the device to an unknown page.
+inline bool isKnownNavigateTarget(const std::string_view target) {
+  return target == NAV_TARGET_TRANSACTIONS_DETAIL || target == NAV_TARGET_SPENDING;
 }
 
 struct InteractiveRegion {
@@ -158,6 +186,8 @@ struct InteractiveRegion {
   int32_t occurrenceId = 0;
   std::string label;
   std::string confirmTitle;
+  // Navigate target, taken verbatim from the region's "page" key.
+  std::string pageTarget;
 };
 
 struct BoardRegions {
@@ -170,6 +200,9 @@ inline bool isValidRegion(const InteractiveRegion& region) {
   }
   if (region.action == RegionAction::ReminderDone) {
     return region.reminderId > 0 && region.occurrenceId > 0;
+  }
+  if (region.action == RegionAction::Navigate) {
+    return isKnownNavigateTarget(region.pageTarget);
   }
   return true;
 }
@@ -256,6 +289,19 @@ inline FlipRefreshDecision nextFlipRefresh(const uint8_t currentFlipCount, const
     return {true, 0u};
   }
   return {false, static_cast<uint8_t>(next)};
+}
+
+// Counts pages whose meta entry does not set scheduled:false. Falls back to the
+// full page count when the field is missing everywhere (older servers), so a
+// board without the flag keeps every page swipeable.
+inline uint8_t countScheduledPages(const std::array<bool, MAX_PAGES>& scheduled, const uint8_t totalPages) {
+  if (totalPages == 0u) return 0u;
+  const uint8_t limit = (totalPages > MAX_PAGES) ? MAX_PAGES : totalPages;
+  uint8_t count = 0u;
+  for (uint8_t i = 0; i < limit; ++i) {
+    if (scheduled[i]) ++count;
+  }
+  return (count == 0u) ? limit : count;
 }
 
 inline uint8_t clampPage(const int page, const uint8_t pageCount) {
@@ -361,6 +407,18 @@ inline std::string buildReminderDonePayload(const int32_t reminderId, const int3
                     static_cast<long>(reminderId), static_cast<long>(occurrenceId));
   if (written <= 0 || static_cast<size_t>(written) >= sizeof(buf)) return {};
   return std::string(buf, static_cast<size_t>(written));
+}
+
+// {"action":"navigate","page":"<target>"} -- posted to buildActionUrl().
+// Returns an empty string for an unknown target so the caller skips the request.
+inline std::string buildNavigatePayload(const std::string_view pageTarget) {
+  if (!isKnownNavigateTarget(pageTarget) || pageTarget.size() > MAX_NAV_TARGET_LEN) return {};
+  std::string payload;
+  payload.reserve(48u + pageTarget.size());
+  payload.append("{\"action\":\"navigate\",\"page\":\"");
+  payload.append(pageTarget);
+  payload.append("\"}");
+  return payload;
 }
 
 inline std::string buildPageBmpUrl(const std::string_view baseUrl, const uint8_t pageNum,

@@ -126,9 +126,9 @@ void DashboardActivity::onEnter() {
     boardRegions = dashboard::BoardRegions{};
   }
 
-  if (boardState.pageCount > 0u) {
+  if (dashboard::displayPageCount(boardState) > 0u) {
     const uint8_t startPage = (initialPage > 0u) ? initialPage : boardState.showPage;
-    currentPage = dashboard::clampPage(startPage, boardState.pageCount);
+    currentPage = dashboard::clampPage(startPage, dashboard::displayPageCount(boardState));
   } else {
     currentPage = 0u;
   }
@@ -142,6 +142,7 @@ void DashboardActivity::onEnter() {
   pendingReminderId = 0;
   pendingOccurrenceId = 0;
   pendingLabel.clear();
+  pendingNavTarget.clear();
   nextRefreshMode = HalDisplay::FULL_REFRESH;
   requestUpdate();
 }
@@ -156,6 +157,7 @@ void DashboardActivity::onExit() {
   pendingReminderId = 0;
   pendingOccurrenceId = 0;
   pendingLabel.clear();
+  pendingNavTarget.clear();
   // Always restore Portrait so Home, Settings, and Diagnostics render normally.
   renderer.setOrientation(GfxRenderer::Portrait);
   Activity::onExit();
@@ -168,8 +170,8 @@ bool DashboardActivity::handleHomeGesture() {
 }
 
 void DashboardActivity::selectPage(const uint8_t page) {
-  if (boardState.pageCount == 0u) return;
-  const uint8_t clamped = dashboard::clampPage(page, boardState.pageCount);
+  if (dashboard::displayPageCount(boardState) == 0u) return;
+  const uint8_t clamped = dashboard::clampPage(page, dashboard::displayPageCount(boardState));
   if (clamped == 0u) return;
 
   const auto decision = dashboard::nextFlipRefresh(flipsSinceFullRefresh, dashboard::getConfig().fullRefreshEvery);
@@ -248,7 +250,9 @@ void DashboardActivity::executePendingOp() {
 #if CROSSPOINT_DASHBOARD_ENABLED
   {
     RenderLock lock;
-    statusOverlay = (op == PendingOp::Refresh) ? "Refreshing..." : "Marking done...";
+    statusOverlay = (op == PendingOp::Refresh)    ? "Refreshing..."
+                    : (op == PendingOp::Navigate) ? "Opening..."
+                                                  : "Marking done...";
   }
   requestUpdateAndWait();
 
@@ -259,6 +263,8 @@ void DashboardActivity::executePendingOp() {
     res.status = dashboard::InteractiveResultStatus::Oom;
   } else if (op == PendingOp::Refresh) {
     res = dashboard::runInteractiveRefresh(*nextState, *nextRegions);
+  } else if (op == PendingOp::Navigate) {
+    res = dashboard::runInteractiveNavigate(pendingNavTarget, *nextState, *nextRegions);
   } else {
     res = dashboard::runInteractiveCompleteReminder(pendingReminderId, pendingOccurrenceId, *nextState, *nextRegions);
   }
@@ -266,15 +272,19 @@ void DashboardActivity::executePendingOp() {
   {
     RenderLock lock;
     statusOverlay.clear();
-    const bool applyUpdatedBoard =
-        (res.status == dashboard::InteractiveResultStatus::Ok ||
-         res.status == dashboard::InteractiveResultStatus::AlreadyDone ||
-         (res.status == dashboard::InteractiveResultStatus::Conflict && nextState && nextState->pageCount > 0u));
+    const bool applyUpdatedBoard = (res.status == dashboard::InteractiveResultStatus::Ok ||
+                                    res.status == dashboard::InteractiveResultStatus::AlreadyDone ||
+                                    (res.status == dashboard::InteractiveResultStatus::Conflict && nextState &&
+                                     dashboard::displayPageCount(*nextState) > 0u));
     if (applyUpdatedBoard && nextState && nextRegions) {
       boardState = std::move(*nextState);
       boardRegions = std::move(*nextRegions);
-      if (boardState.pageCount > 0u) {
-        currentPage = dashboard::clampPage(currentPage > 0u ? currentPage : boardState.showPage, boardState.pageCount);
+      const uint8_t displayCount = dashboard::displayPageCount(boardState);
+      if (displayCount > 0u) {
+        // A navigate tap is resolved server-side: follow show_page instead of
+        // keeping the page we were on.
+        const uint8_t target = (op == PendingOp::Navigate) ? boardState.showPage : currentPage;
+        currentPage = dashboard::clampPage(target > 0u ? target : boardState.showPage, displayCount);
       } else {
         currentPage = 0u;
       }
@@ -389,6 +399,9 @@ void DashboardActivity::loop() {
           pendingOp = PendingOp::Refresh;
         } else if (hit->action == dashboard::RegionAction::ReminderDone) {
           showConfirmReminder(*hit);
+        } else if (hit->action == dashboard::RegionAction::Navigate) {
+          pendingNavTarget = hit->pageTarget;
+          pendingOp = PendingOp::Navigate;
         }
         return;
       }
@@ -434,7 +447,8 @@ bool composePageToRenderer(GfxRenderer& renderer, const dashboard::BoardState& b
   std::unique_ptr<Bitmap> bitmap;
   bool validBmp = false;
 
-  if (boardState.pageCount > 0u && currentPage >= 1u && currentPage <= boardState.pageCount) {
+  const uint8_t displayCount = dashboard::displayPageCount(boardState);
+  if (displayCount > 0u && currentPage >= 1u && currentPage <= displayCount) {
     char path[48];
     if (dashboard::buildPageFilePath(currentPage, path, sizeof(path))) {
       if (Storage.openFileForRead("DASH", path, file)) {
@@ -496,7 +510,7 @@ bool composePageToRenderer(GfxRenderer& renderer, const dashboard::BoardState& b
     renderer.drawCenteredText(UI_10_FONT_ID, screenH / 2 + 12, "Hold Home to exit", true);
   }
 
-  renderPageIndicator(renderer, currentPage, boardState.pageCount);
+  renderPageIndicator(renderer, currentPage, displayCount);
   return paintedBmp;
 }
 
