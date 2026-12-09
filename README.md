@@ -161,6 +161,7 @@ Conversion runs the firmware repo's `lib/EpdFont/scripts/fontconvert_sdcard.py` 
 - [Project scope](./SCOPE.md)
 - [Contributing docs](./docs/contributing/README.md)
 - [Touch and UI development](./docs/contributing/touch-and-ui.md) - how to build new screens on the FreeInkUI activity bases (UiListActivity and friends), plus build envs for the non-Xteink touch devices
+- [Wall Dashboard Mode](./docs/wall-dashboard.md) - Xteink X4 Pro wall dashboard firmware mode in this fork, built to work together with the companion [pudgy-eink-board](https://github.com/OverdriveNGain/pudgy-eink-board) server repository
 
 ---
 

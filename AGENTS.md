@@ -12,6 +12,15 @@ Use the [SDK documentation](freeink-sdk/docs/README.md) and
 Check `git submodule status`: a different local SDK revision must be accounted
 for, not silently treated as the pinned firmware dependency.
 
+## Companion repository (Wall Dashboard)
+
+This CrossPoint fork (`OverdriveNGain/xtensible`) works together with the companion server repository [`OverdriveNGain/pudgy-eink-board`](https://github.com/OverdriveNGain/pudgy-eink-board) (local sibling workspace `../workspace-eink-board`).
+
+- **This repository (`xtensible`, device/firmware side)** implements Xteink X4 Pro Wall Dashboard Mode: deep-sleep timer wakeup, Wi-Fi sync, the `/board/` BMP cache, touch and button page navigation, the bottom 24 px page indicator, and the diagnostics screen.
+- **Companion repository (`pudgy-eink-board`, server side)** pre-renders 1-bit `480x800` portrait and `800x480` landscape BMPs from read-only databases, computes time-of-day `show_page` and `next_wake_seconds`, and serves `/api/v1/board/*`.
+
+See [docs/wall-dashboard.md](docs/wall-dashboard.md) for firmware behavior and configuration, and `pudgy-eink-board`'s `docs/01-api-contract.md` for the shared server <-> device contract. Coordinate any change to `/api/v1/board/*` endpoints, `X-Board-Token` auth headers, `meta` JSON fields, `ETag`/`304` semantics, orientation handling, or BMP format and the reserved 24 px bottom strip across both repositories.
+
 ## Start here
 
 At session start, run `uname -s`, `git branch --show-current`, `git remote -v`, and `git status --short`. Integration work targets `develop`.
@@ -44,6 +53,7 @@ Use the table to find guidance for the decisions being changed. Read relevant se
 | Cache formats, layout persistence, or invalidation | [versioning](.agents/rules/generated-files-cache.md#cache-file-format-versioning) and [invalidation](.agents/rules/generated-files-cache.md#cache-invalidation-rules) |
 | New features, activities, settings, libraries, or dependencies | `SCOPE.md` and the `scope-discipline` skill |
 | Restructuring, extraction, or separating unrelated cleanup | the `refactor-for-review` skill |
+| Wall dashboard mode, board API client, or server contract | [wall-dashboard.md](docs/wall-dashboard.md) and companion server repo `OverdriveNGain/pudgy-eink-board` (`../workspace-eink-board`, see its `docs/01-api-contract.md`) |
 
 Repository-local skills live under `.agents/skills/`. Their descriptions identify specific procedures to use when needed; a keyword match alone does not require loading a skill.
 

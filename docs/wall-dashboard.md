@@ -4,6 +4,10 @@ Wall dashboard mode turns the Xteink X4 Pro (`x4pro` firmware) into a multi-page
 
 When the user turns the device on deliberately (Power button wake), it opens the cached page for the current slot (`showPage`) immediately before any network activity, accepts horizontal swipes, edge taps, and Previous/Next button flips, and returns to deep sleep on the standard idle timeout or Power button press. The next scheduled timer wake always paints the wake-time `show_page` again, never the page the user last swiped to.
 
+## Companion Server Repository
+
+Wall Dashboard Mode works together with the companion server repository [`OverdriveNGain/pudgy-eink-board`](https://github.com/OverdriveNGain/pudgy-eink-board) (local sibling workspace `../workspace-eink-board`). That repository serves the `/api/v1/board/*` endpoints, renders the 1-bit BMP pages (`480x800` portrait or `800x480` landscape), schedules `show_page` and `next_wake_seconds`, and hosts the shared wire contract in its `docs/01-api-contract.md`. Keep protocol, orientation, and BMP layout changes (including the reserved 24 px bottom strip) in sync across both repositories.
+
 ## Prerequisites
 
 1. Join and save at least one Wi-Fi network on the device (`Settings -> Connectivity -> Wi-Fi Networks`, stored in `/.crosspoint/wifi.json`).
